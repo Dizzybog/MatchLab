@@ -2080,8 +2080,9 @@ fn strict_anime_imdb_year_eligible(
     let Some(imdb)=anime.get("imdb_id").and_then(Value::as_str)else{
         return false;
     };
-    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year=?2)",
-        rusqlite::params![imdb,year],|row|row.get::<_,bool>(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
+        rusqlite::params![imdb,year-imdb_matcher::STRICT_YEAR_WINDOW,
+            year+imdb_matcher::STRICT_YEAR_WINDOW],|row|row.get::<_,bool>(0))
         .unwrap_or(false)
 }
 
@@ -2370,6 +2371,64 @@ fn anidb_related_to_selected_imdb(
         rusqlite::params![imdb,anidb_id],|r|r.get(0))
         .map_err(|e|e.to_string())?;
     Ok(link!=0)
+}
+
+/// A published SID and ASID must describe the same series: the AniDB ID has
+/// to be linked to the selected IMDb title (Anime-Lists or the anime ID
+/// map). Otherwise the IMDb identity wins and the AniDB part is dropped.
+/// A separate IMDb series of a remapped season (#179) is linked through
+/// its parent by design and keeps its ASID.
+fn drop_unlinked_anidb(db:&Connection,winner:&mut Value,
+    parsed:&serde_json::Map<String,Value>)->Result<(),String>{
+    let Some(imdb)=winner["imdb_id"].as_str().map(str::to_owned)else{return Ok(())};
+    if !metadata_import::valid_imdb_id(&imdb)
+        || winner["anidb_separate_series"]==true{return Ok(());}
+    let title=parsed.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let (season,episode)=(winner["season"].as_i64(),winner["episode"].as_i64());
+    // Linked directly, or the selected work is the separate IMDb series
+    // (#179) of a parent the AniDB ID is mapped to.
+    let linked=|winner:&Value,anidb:&str|->Result<bool,String>{
+        if anidb_related_to_selected_imdb(db,winner,anidb)?{return Ok(true);}
+        let (Some(season),Some(episode))=(season,episode)else{return Ok(false)};
+        let parents=db.prepare("SELECT DISTINCT imdb_id FROM anime_series_map WHERE anidb_id=?1")
+            .and_then(|mut stmt|stmt.query_map([anidb],|row|row.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e|e.to_string())?;
+        for parent in parents {
+            if parent!=imdb && separate_imdb_series(db,&title,&parent,anidb,season,episode)?
+                .as_deref()==Some(imdb.as_str()){return Ok(true);}
+        }
+        Ok(false)
+    };
+    let mut unlinked=Vec::new();
+    if let Some(anidb)=winner.pointer("/anime/anidb_id").and_then(Value::as_str)
+        .map(str::to_owned)
+        && !linked(winner,&anidb)?{
+        winner["anime"]=Value::Null;
+        unlinked.push(anidb);
+    }
+    let segment_ids=winner.pointer("/episode_range/segments").and_then(Value::as_array)
+        .map(|segments|segments.iter()
+            .filter_map(|segment|segment["anidb_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut segments_unlinked=false;
+    for anidb in segment_ids {
+        if !linked(winner,&anidb)?{
+            segments_unlinked=true;
+            if !unlinked.contains(&anidb){unlinked.push(anidb);}
+        }
+    }
+    if segments_unlinked && let Some(range)=winner.get_mut("episode_range")
+        .and_then(Value::as_object_mut){
+        // Keep the verified IMDb range; publish no ASIDs for it.
+        range.insert("segments".into(),json!([]));
+        range.insert("complete".into(),json!(false));
+    }
+    if !unlinked.is_empty(){
+        winner["anidb_unlinked"]=json!(unlinked);
+    }
+    Ok(())
 }
 
 /// Public requests apply the release identity gate; dashboard diagnostics
@@ -3885,6 +3944,7 @@ fn diagnose_with_policy(
         reconcile_series_coordinates(&db,winner,parsed)?;
         official_numbering_after_prologue(&db,winner,parsed)?;
         separate_series_asid(&db,winner,parsed)?;
+        drop_unlinked_anidb(&db,winner,parsed)?;
     }
     let reason = if rejected_future_airdate&&selected.is_none(){
         "Release date predates the series without a verified episode airdate"
@@ -7784,6 +7844,41 @@ mod tests {
     }
 
     #[test]
+    fn unlinked_anidb_id_is_dropped_and_imdb_wins(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE imdb_ratings(imdb_id TEXT,num_votes INTEGER);
+            INSERT INTO anime_series_map VALUES('tt0388629','69','81797',0);
+            INSERT INTO anime_ids VALUES('tt0388629','anidb','69');").unwrap();
+        let parsed=serde_json::Map::new();
+        // Linked pair: kept.
+        let mut linked=json!({"imdb_id":"tt0388629","season":1,"episode":5,
+            "anime":{"anidb_id":"69","episode":5,"asid":"69:5"}});
+        drop_unlinked_anidb(&db,&mut linked,&parsed).unwrap();
+        assert_eq!(linked["anime"]["asid"],"69:5");
+        // The One Piece AniDB ID on the live-action IMDb series: dropped.
+        let mut mismatch=json!({"imdb_id":"tt11737520","season":1,"episode":5,
+            "anime":{"anidb_id":"69","episode":5,"asid":"69:5"},
+            "episode_range":{"segments":[{"anidb_id":"69"}],"complete":true}});
+        drop_unlinked_anidb(&db,&mut mismatch,&parsed).unwrap();
+        assert!(mismatch["anime"].is_null());
+        assert_eq!(mismatch["episode_range"]["segments"],json!([]));
+        assert_eq!(mismatch["episode_range"]["complete"],false);
+        assert_eq!(mismatch["anidb_unlinked"],json!(["69"]));
+        assert_eq!(public_match_response(Some(mismatch))["asid_start"],Value::Null);
+        // A separate IMDb series of a remapped season (#179) keeps its ASID.
+        let mut separate=json!({"imdb_id":"tt14986406","season":1,"episode":1,
+            "anidb_separate_series":true,
+            "anime":{"anidb_id":"15449","episode":1,"asid":"15449:1"}});
+        drop_unlinked_anidb(&db,&mut separate,&parsed).unwrap();
+        assert_eq!(separate["anime"]["asid"],"15449:1");
+    }
+
+    #[test]
     fn strict_year_also_filters_direct_anime_priority_identities(){
         let db=Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
@@ -7797,6 +7892,9 @@ mod tests {
         let recent=json!({"imdb_id":"tt2222222","season":1,"episode":4});
         let unknown=json!({"imdb_id":"tt3333333","season":1,"episode":4});
         assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2021),true));
+        assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2022),true),"one year either way");
+        assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2020),true),"one year either way");
+        assert!(!strict_anime_imdb_year_eligible(&db,&recent,Some(2023),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&old,Some(2021),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&unknown,Some(2021),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&json!({"imdb_id":"tt0000000"}),Some(2021),true));
