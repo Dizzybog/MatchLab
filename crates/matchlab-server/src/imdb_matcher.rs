@@ -1253,6 +1253,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         Some(shortlist_metadata(db,&ids)?)
     }else{None};
     let mut output=Vec::new();
+    let mut work_votes=Vec::new();
     for (_,id,aliases) in ranked_groups{
         let prefetched=metadata.as_mut().and_then(|rows|rows.remove(&id));
         let votes:i64=if let Some((votes,_))=prefetched.as_ref() {*votes}else{
@@ -1272,19 +1273,12 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             }
             ids
         };
-        // Among otherwise tied series (One Piece: the anime and the live-action
-        // series share the title), a season in the release title points to
-        // the regular series, and no season to the anime. It ranks after the
-        // AniDB-title and primary-title rules and before votes, so year,
-        // title fit, region and eligibility for the season still decide first.
-        let kind=if series {
-            let anime=ids.contains_key("anidb");
-            i32::from(if required_season>0 {anime}else{!anime})
-        }else{0};
         // Tantivy returns equally ranked aliases of one work in hash order.
         // Break the remaining tie by IMDb's own alias ordering and then the
-        // text, so the published title is identical on every run.
-        let anidb=anidb_rank(&id,votes)*2+kind;
+        // text, so the published title is identical on every run. The
+        // series/anime preference below is constant per work, so it is
+        // added to the score only once every work's votes are known.
+        let anidb=anidb_rank(&id,votes)*2;
         let (best,fit)=aliases.into_iter().min_by(|(a,fit_a),(b,fit_b)|
             (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes),
                 a.ordering,&a.title)
@@ -1292,8 +1286,33 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
                 b.ordering,&b.title))
         ).unwrap();
         let score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes));
+        work_votes.push(votes);
         output.push((score,Match{imdb_id:id,title:best.title.clone(),year:best.year,
             category:best.category,matched_title:best.title,anime_ids:ids,media_type:best.media_type}));
+    }
+    // Among otherwise tied series (One Piece: the anime and the live-action
+    // series share the title), a season in the release title points to the
+    // regular series, and no season to the anime. The preferred kind needs
+    // at least a quarter of the other kind's best votes, so an obscure
+    // same-name series never displaces a well-known one (Monster S01E50:
+    // a 148-vote drama does not beat the anime). It ranks after the
+    // AniDB-title and primary-title rules and before votes, so year, title
+    // fit, region and eligibility for the season still decide first.
+    if series {
+        let is_anime=|hit:&Match|hit.anime_ids.contains_key("anidb");
+        let best_votes=|anime:bool|output.iter().zip(&work_votes)
+            .filter(|((_,hit),_)|is_anime(hit)==anime)
+            .map(|(_,votes)|*votes).max();
+        let (best_anime,best_regular)=(best_votes(true),best_votes(false));
+        if let (Some(best_anime),Some(best_regular))=(best_anime,best_regular){
+            let prefer_anime=required_season<=0;
+            let rival_best=if prefer_anime {best_regular}else{best_anime};
+            for (((_,rank),hit),votes) in output.iter_mut().zip(&work_votes){
+                let preferred=is_anime(hit)==prefer_anime
+                    && votes.saturating_mul(4)>=rival_best;
+                rank.2+=i32::from(!preferred);
+            }
+        }
     }
     // Broad matching ranks an explicit film year instead of requiring it.
     // A different film is still not the release: a partial title must be
@@ -2404,6 +2423,33 @@ mod tests{
         // A season only the anime has: the regular series is not eligible.
         let late=search(&db,"One Piece",None,true,22,"One.Piece.S22E01",true,1).unwrap();
         assert_eq!(late[0].imdb_id,"tt0388629");
+    }
+
+    #[test]
+    fn obscure_same_title_series_never_displaces_a_well_known_anime(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_season INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            INSERT INTO titles VALUES
+                ('tt0434706','Monster','monster',2004,'series','',0,0,'tvSeries'),
+                ('tt5569480','Monster','monster',2016,'series','',0,0,'tvSeries');
+            INSERT INTO imdb_ratings VALUES('tt0434706',77500),('tt5569480',148);
+            INSERT INTO anime_ids VALUES('tt0434706','anidb','1539');
+            INSERT INTO anime_series_map VALUES('tt0434706','1539',0);
+            INSERT INTO seasons VALUES('tt0434706',1),('tt5569480',1);")
+            .unwrap();
+        // The 148-vote drama has under a quarter of the anime's votes, so a
+        // season in the title does not make it the preferred series.
+        let hits=search(&db,"Monster",None,true,1,"Monster.S01E50",true,1).unwrap();
+        assert_eq!(hits[0].imdb_id,"tt0434706");
     }
 
     #[test]
