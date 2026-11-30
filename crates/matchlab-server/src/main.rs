@@ -2080,8 +2080,9 @@ fn strict_anime_imdb_year_eligible(
     let Some(imdb)=anime.get("imdb_id").and_then(Value::as_str)else{
         return false;
     };
-    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year=?2)",
-        rusqlite::params![imdb,year],|row|row.get::<_,bool>(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
+        rusqlite::params![imdb,year-imdb_matcher::STRICT_YEAR_WINDOW,
+            year+imdb_matcher::STRICT_YEAR_WINDOW],|row|row.get::<_,bool>(0))
         .unwrap_or(false)
 }
 
@@ -7797,6 +7798,9 @@ mod tests {
         let recent=json!({"imdb_id":"tt2222222","season":1,"episode":4});
         let unknown=json!({"imdb_id":"tt3333333","season":1,"episode":4});
         assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2021),true));
+        assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2022),true),"one year either way");
+        assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2020),true),"one year either way");
+        assert!(!strict_anime_imdb_year_eligible(&db,&recent,Some(2023),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&old,Some(2021),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&unknown,Some(2021),true));
         assert!(!strict_anime_imdb_year_eligible(&db,&json!({"imdb_id":"tt0000000"}),Some(2021),true));

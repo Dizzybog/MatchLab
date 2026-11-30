@@ -47,10 +47,15 @@ pub struct Match {
     pub matched_title:String,pub anime_ids:BTreeMap<String,String>,pub media_type:String,
 }
 /// Strict mode treats an explicit release production year as an identity
-/// constraint. The candidate's IMDb year must be known and exactly equal.
-/// Non-strict keeps year as a ranking signal instead of a hard gate.
+/// constraint. The candidate's IMDb year must be known and within
+/// `STRICT_YEAR_WINDOW` years of it, which absorbs festival vs. release
+/// years. Non-strict keeps year as a ranking signal instead of a hard gate.
+pub(crate) const STRICT_YEAR_WINDOW:i32=1;
 pub(crate) fn year_eligible(strict:bool,year:Option<i32>,candidate_year:i32)->bool{
-    !strict || year.is_none_or(|requested|candidate_year==requested)
+    !strict || year.is_none_or(|requested|strict_year_matches(requested,candidate_year))
+}
+pub(crate) fn strict_year_matches(requested:i32,candidate_year:i32)->bool{
+    candidate_year>0 && (candidate_year-requested).abs()<=STRICT_YEAR_WINDOW
 }
 fn is_series(t:&str)->bool {t=="tvSeries" || t=="tvMiniSeries"}
 fn allowed(t:&str,series:bool,year:Option<i32>)->bool {
@@ -1278,7 +1283,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     // A different film is still not the release: a partial title must be
     // within one year, and a complete title may differ by two years only
     // when it is the single complete-title identity (festival vs. release).
-    // Strict mode already requires exact equality; series are unaffected
+    // Strict mode already applies its own window; series are unaffected
     // because their release year is often a later season's air year.
     if !strict && !series && let Some(requested)=year {
         let complete=output.iter().filter(|((fit,_),_)|fit.tier==0).count();
@@ -1521,8 +1526,10 @@ mod tests{
             ("Dream Horse [Not a Catalog Alias]",Some(2020),false),
             ("Bright Dream [Dream Horse 葉]",Some(2020),false),
             ("Bright Dream [Dream and Horse 夢]",Some(2020),false),
-            ("Calendar Primary (Calendar Other)",Some(2020),false),
-            ("Calendar Primary (Calendar Other)",Some(2021),false),
+            // The components' years (2020, 2021) must both lie within one
+            // year of the release year.
+            ("Calendar Primary (Calendar Other)",Some(2019),false),
+            ("Calendar Primary (Calendar Other)",Some(2022),false),
             ("Type Primary [Type Other]",Some(2020),false),
             ("Type Primary [Type Other]",Some(2020),true),
             ("Shared First [Shared Second]",Some(2020),false),
@@ -1530,6 +1537,12 @@ mod tests{
             let found=search_inner_mode(&db,title,year,series,0,title,false,1,
                 false,true).unwrap().0;
             assert!(found.is_empty(),"unverified/ambiguous component: {title}: {found:?}");
+        }
+        for year in [2020,2021]{
+            let found=search_inner_mode(&db,"Calendar Primary (Calendar Other)",Some(year),
+                false,0,"Calendar Primary (Calendar Other)",false,1,false,true).unwrap().0;
+            assert_eq!(found.first().map(|hit|hit.imdb_id.as_str()),Some("tt0000400"),
+                "both components within one year of {year}");
         }
     }
 
@@ -1909,6 +1922,10 @@ mod tests{
     #[test]
     fn requested_production_year_is_a_hard_constraint_only_in_strict_mode(){
         assert!(year_eligible(true,Some(2023),2023));
+        assert!(year_eligible(true,Some(2023),2022),"strict allows one year either way");
+        assert!(year_eligible(true,Some(2023),2024),"strict allows one year either way");
+        assert!(!year_eligible(true,Some(2023),2021));
+        assert!(!year_eligible(true,Some(2023),2025));
         assert!(!year_eligible(true,Some(2023),2005));
         assert!(!year_eligible(true,Some(2023),0));
         assert!(year_eligible(true,None,2005));
