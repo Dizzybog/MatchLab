@@ -1645,8 +1645,8 @@ fn year_signal_eligible(
     release_year:Option<i32>,candidate_year:i32,
     has_parsed_season:bool,verified_anime:bool,has_parsed_quality:bool,
 )->bool{
-    let matching_year=release_year.is_some_and(|release|
-        candidate_year>0 && candidate_year==release);
+    let matching_year=release_year.is_some()
+        && imdb_matcher::year_eligible(release_year,candidate_year);
     matching_year||has_parsed_season||verified_anime||has_parsed_quality
 }
 fn parsed_quality_signal(parsed:&serde_json::Map<String,Value>)->bool{
@@ -2068,20 +2068,18 @@ struct ImdbIdentityGate<'a>{
     verified_absolute_episode:Option<&'a str>,
 }
 // The AniDB episode resolver can promote an IMDb identity independently of
-// imdb_matcher::search_validated. It must obey the SAME strict production-year
-// rule, not just the ranked IMDb shortlist. The narrow primary-key lookup is
+// imdb_matcher::search_validated. It must obey the SAME production-year
+// window, not just the ranked IMDb shortlist. The narrow primary-key lookup is
 // necessary ONLY when a requested year exists and the resolver produced a
-// separate anime identity; yearless and non-strict requests incur no SQL.
-fn strict_anime_imdb_year_eligible(
-    db:&Connection,anime:&Value,year:Option<i32>,strict:bool,
-)->bool{
-    if !strict {return true;}
+// separate anime identity; yearless requests incur no SQL.
+fn anime_imdb_year_eligible(db:&Connection,anime:&Value,year:Option<i32>)->bool{
     let Some(year)=year else{return true;};
     let Some(imdb)=anime.get("imdb_id").and_then(Value::as_str)else{
         return false;
     };
-    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year=?2)",
-        rusqlite::params![imdb,year],|row|row.get::<_,bool>(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
+        rusqlite::params![imdb,year-imdb_matcher::YEAR_WINDOW,year+imdb_matcher::YEAR_WINDOW],
+        |row|row.get::<_,bool>(0))
         .unwrap_or(false)
 }
 
@@ -2107,7 +2105,7 @@ fn filter_request_imdb_candidates(
         // Apply the same hard constraint after any supplementary candidate
         // promotion, including verified anime episode recovery. This also
         // covers dashboard diagnostics, not only the public API gate.
-        imdb_matcher::year_eligible(gate.strict,gate.year,candidate.year)
+        imdb_matcher::year_eligible(gate.year,candidate.year)
             && (gate.collection_year_range.is_none() ||
                 !matches!(candidate.media_type.as_str(),"tvSeries"|"tvMiniSeries"))
             && (!matches!(gate.policy,MatchPolicy::PublicApi)
@@ -3232,8 +3230,7 @@ fn diagnose_with_policy(
     // The separate AniDB-priority branch below does not pass through
     // filter_request_imdb_candidates: validate its IMDb production year
     // before it can publish an SID in strict mode.
-    let anime=anime.filter(|a|strict_anime_imdb_year_eligible(
-        &db,a,year,strict_match_mode()));
+    let anime=anime.filter(|a|anime_imdb_year_eligible(&db,a,year));
     let mut selected = if let Some(a) = &anime {
         let imdb_id = a["imdb_id"].as_str().unwrap_or_default();
         let season = a["season"].as_i64();
@@ -7784,7 +7781,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_year_also_filters_direct_anime_priority_identities(){
+    fn release_year_also_filters_direct_anime_priority_identities(){
         let db=Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
             year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
@@ -7796,13 +7793,15 @@ mod tests {
         let old=json!({"imdb_id":"tt1111111","season":1,"episode":4});
         let recent=json!({"imdb_id":"tt2222222","season":1,"episode":4});
         let unknown=json!({"imdb_id":"tt3333333","season":1,"episode":4});
-        assert!(strict_anime_imdb_year_eligible(&db,&recent,Some(2021),true));
-        assert!(!strict_anime_imdb_year_eligible(&db,&old,Some(2021),true));
-        assert!(!strict_anime_imdb_year_eligible(&db,&unknown,Some(2021),true));
-        assert!(!strict_anime_imdb_year_eligible(&db,&json!({"imdb_id":"tt0000000"}),Some(2021),true));
-        assert!(!strict_anime_imdb_year_eligible(&db,&json!({}),Some(2021),true));
-        assert!(strict_anime_imdb_year_eligible(&db,&old,None,true));
-        assert!(strict_anime_imdb_year_eligible(&db,&old,Some(2021),false));
+        assert!(anime_imdb_year_eligible(&db,&recent,Some(2021)));
+        assert!(anime_imdb_year_eligible(&db,&recent,Some(2022)),"one year either way");
+        assert!(anime_imdb_year_eligible(&db,&recent,Some(2020)),"one year either way");
+        assert!(!anime_imdb_year_eligible(&db,&recent,Some(2023)));
+        assert!(!anime_imdb_year_eligible(&db,&old,Some(2021)));
+        assert!(!anime_imdb_year_eligible(&db,&unknown,Some(2021)));
+        assert!(!anime_imdb_year_eligible(&db,&json!({"imdb_id":"tt0000000"}),Some(2021)));
+        assert!(!anime_imdb_year_eligible(&db,&json!({}),Some(2021)));
+        assert!(anime_imdb_year_eligible(&db,&old,None));
     }
 
     #[test]

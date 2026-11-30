@@ -46,11 +46,14 @@ pub struct Match {
     pub imdb_id:String,pub title:String,pub year:i32,pub category:String,
     pub matched_title:String,pub anime_ids:BTreeMap<String,String>,pub media_type:String,
 }
-/// Strict mode treats an explicit release production year as an identity
-/// constraint. The candidate's IMDb year must be known and exactly equal.
-/// Non-strict keeps year as a ranking signal instead of a hard gate.
-pub(crate) fn year_eligible(strict:bool,year:Option<i32>,candidate_year:i32)->bool{
-    !strict || year.is_none_or(|requested|candidate_year==requested)
+/// An explicit release year is an identity constraint in both strict and
+/// non-strict mode: the candidate's IMDb year must be known and within one
+/// year of it. One year absorbs festival vs. release years and releases dated
+/// by their first air date. Without a release year, every candidate passes.
+pub(crate) const YEAR_WINDOW:i32=1;
+pub(crate) fn year_eligible(year:Option<i32>,candidate_year:i32)->bool{
+    year.is_none_or(|requested|candidate_year>0
+        && (candidate_year-requested).abs()<=YEAR_WINDOW)
 }
 fn is_series(t:&str)->bool {t=="tvSeries" || t=="tvMiniSeries"}
 fn allowed(t:&str,series:bool,year:Option<i32>)->bool {
@@ -261,7 +264,7 @@ fn bilingual_exact_aliases(
         let count=crate::title_normalization::title_word_count(name);
         let rows=exact(db,&key)?.into_iter().filter(|row|
             complete_title_alias(row,&key,&words,count)
-                &&year_eligible(true,year,row.year)).collect();
+                &&year_eligible(year,row.year)).collect();
         filter_eligible(db,rows,series,year,season)
     };
     let first=eligible_aliases(first)?;
@@ -908,10 +911,8 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         let release_text=semantic_full_release.join(" ");
         rows.retain(|row|non_latin_alias_words_in_release(row,&release_text));
     }
-    let rows=if strict {
-        rows.into_iter().filter(|row|year_eligible(true,year,row.year))
-            .collect()
-    }else{rows};
+    let rows=rows.into_iter().filter(|row|year_eligible(year,row.year))
+        .collect::<Vec<_>>();
     let eligible_rows=filter_eligible(db,rows,series,year,required_season)?;
     // An exact title can exist but be ineligible for the requested media
     // type/season. Avoid letting another alias with the same ASCII key
@@ -939,7 +940,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             // torrent year before the identity enters the strict shortlist.
             let anime_rows=filter_eligible(db,
                 aliases.into_iter().map(Aka::from)
-                    .filter(|row|year_eligible(true,year,row.year)).collect(),
+                    .filter(|row|year_eligible(year,row.year)).collect(),
                 series,year,required_season)?;
             strict_anime_ids.extend(anime_rows.iter().map(|row|row.imdb_id.clone()));
             rows.extend(anime_rows);
@@ -1274,20 +1275,9 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         output.push((score,Match{imdb_id:id,title:best.title.clone(),year:best.year,
             category:best.category,matched_title:best.title,anime_ids:ids,media_type:best.media_type}));
     }
-    // Broad matching ranks an explicit film year instead of requiring it.
-    // A different film is still not the release: a partial title must be
-    // within one year, and a complete title may differ by two years only
-    // when it is the single complete-title identity (festival vs. release).
-    // Strict mode already requires exact equality; series are unaffected
-    // because their release year is often a later season's air year.
-    if !strict && !series && let Some(requested)=year {
-        let complete=output.iter().filter(|((fit,_),_)|fit.tier==0).count();
-        output.retain(|((fit,_),hit)|{
-            if hit.year<=0 {return fit.tier==0;}
-            let distance=(i64::from(hit.year)-i64::from(requested)).abs();
-            distance<=1 || (fit.tier==0 && distance==2 && complete==1)
-        });
-    }
+    // The same year window applies to every candidate in both modes,
+    // including identities promoted after the title search.
+    output.retain(|(_,hit)|year_eligible(year,hit.year));
     output.sort_by(|a,b|a.0.cmp(&b.0));
     Ok((output.into_iter().take(limit).map(|(_,m)|m).collect(),exact_only))
 }
@@ -1907,14 +1897,16 @@ mod tests{
     }
 
     #[test]
-    fn requested_production_year_is_a_hard_constraint_only_in_strict_mode(){
-        assert!(year_eligible(true,Some(2023),2023));
-        assert!(!year_eligible(true,Some(2023),2005));
-        assert!(!year_eligible(true,Some(2023),0));
-        assert!(year_eligible(true,None,2005));
-        assert!(year_eligible(true,None,0));
-        assert!(year_eligible(false,Some(2023),2005));
-        assert!(year_eligible(false,Some(2023),0));
+    fn requested_production_year_allows_one_year_in_both_modes(){
+        assert!(year_eligible(Some(2023),2023));
+        assert!(year_eligible(Some(2023),2022));
+        assert!(year_eligible(Some(2023),2024));
+        assert!(!year_eligible(Some(2023),2021));
+        assert!(!year_eligible(Some(2023),2025));
+        assert!(!year_eligible(Some(2023),2005));
+        assert!(!year_eligible(Some(2023),0),"an unknown IMDb year cannot satisfy a release year");
+        assert!(year_eligible(None,2005));
+        assert!(year_eligible(None,0));
     }
 
     #[test]
