@@ -1021,6 +1021,13 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     let mut groups:BTreeMap<String,Vec<(Aka,TitleFit)>>=BTreeMap::new();
     let semantic_content_length=semantic_content.iter()
         .map(|word|word.chars().count()).sum::<usize>();
+    // When the release names a season and the unique AniDB identity already
+    // holds the exact IMDb title, it needs no boost to be found; without it,
+    // a regular series with the same title (One Piece live action) competes
+    // on equal terms and the series/anime rule in the ranking decides.
+    let anime_boost=strict_anime_ids.len()==1 && !(series && required_season>0
+        && rows.iter().any(|row|strict_anime_ids.contains(&row.imdb_id)
+            && complete_title_alias(row,&key,&semantic_release,source_word_count)));
     for row in rows{
         if strict {
             let exact_imdb=complete_title_alias(&row,&key,
@@ -1040,7 +1047,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             // do not grant any one of them an arbitrary priority.
             // Country-equivalent exact aliases outrank an unqualified IMDb
             // title but never replace a verified unique anime identity.
-            let preference=if exact_anime && strict_anime_ids.len()==1 {2}
+            let preference=if exact_anime && anime_boost {2}
                 else if exact_country {1}else{0};
             let fit=TitleFit{tier:0,word_gap:0,longest_first:-preference,
                 unmatched_bp:0,edge:0};
@@ -1252,16 +1259,6 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             db.query_row("SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[&id],|r|r.get(0))
                 .optional().unwrap_or(None).unwrap_or(0)
         };
-        // Tantivy returns equally ranked aliases of one work in hash order.
-        // Break the remaining tie by IMDb's own alias ordering and then the
-        // text, so the published title is identical on every run.
-        let anidb=anidb_rank(&id,votes);
-        let (best,fit)=aliases.into_iter().min_by(|(a,fit_a),(b,fit_b)|
-            (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes),
-                a.ordering,&a.title)
-            .cmp(&(*fit_b,rank_without_id(b,year,duplicates.contains(&b.clean),country,anidb,votes),
-                b.ordering,&b.title))
-        ).unwrap();
         let ids=if let Some((_,ids))=prefetched{ids}else{
             let mut ids=BTreeMap::new();
             let mut stmt=db.prepare("SELECT type,value FROM anime_ids WHERE group_id=?1")?;
@@ -1275,6 +1272,25 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             }
             ids
         };
+        // Among otherwise tied series (One Piece: the anime and the live-action
+        // series share the title), a season in the release title points to
+        // the regular series, and no season to the anime. It ranks after the
+        // AniDB-title and primary-title rules and before votes, so year,
+        // title fit, region and eligibility for the season still decide first.
+        let kind=if series {
+            let anime=ids.contains_key("anidb");
+            i32::from(if required_season>0 {anime}else{!anime})
+        }else{0};
+        // Tantivy returns equally ranked aliases of one work in hash order.
+        // Break the remaining tie by IMDb's own alias ordering and then the
+        // text, so the published title is identical on every run.
+        let anidb=anidb_rank(&id,votes)*2+kind;
+        let (best,fit)=aliases.into_iter().min_by(|(a,fit_a),(b,fit_b)|
+            (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes),
+                a.ordering,&a.title)
+            .cmp(&(*fit_b,rank_without_id(b,year,duplicates.contains(&b.clean),country,anidb,votes),
+                b.ordering,&b.title))
+        ).unwrap();
         let score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes));
         output.push((score,Match{imdb_id:id,title:best.title.clone(),year:best.year,
             category:best.category,matched_title:best.title,anime_ids:ids,media_type:best.media_type}));
@@ -2356,6 +2372,40 @@ mod tests{
         assert_eq!(found[0].imdb_id,"tttv",
             "media type and original flag are not ranking factors");
     }
+    #[test]
+    fn same_title_series_prefers_regular_series_with_season_and_anime_without(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_season INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            INSERT INTO titles VALUES
+                ('tt0388629','One Piece','onepiece',1999,'series','',0,0,'tvSeries'),
+                ('tt11737520','One Piece','onepiece',2023,'series','',0,0,'tvSeries');
+            INSERT INTO imdb_ratings VALUES('tt0388629',370000),('tt11737520',210000);
+            INSERT INTO anime_ids VALUES('tt0388629','anidb','69');
+            INSERT INTO anime_series_map VALUES('tt0388629','69',0);
+            INSERT INTO seasons VALUES('tt0388629',22),('tt11737520',3);")
+            .unwrap();
+        // A season in the release title: the regular (live-action) series,
+        // even though the anime has more votes.
+        let season=search(&db,"One Piece",None,true,1,"One.Piece.S01E01",true,1).unwrap();
+        assert_eq!(season[0].imdb_id,"tt11737520");
+        // No season: the anime.
+        let absolute=search(&db,"One Piece",None,true,0,"One Piece - 1071",true,1).unwrap();
+        assert_eq!(absolute[0].imdb_id,"tt0388629");
+        // An explicit year still decides first.
+        let dated=search(&db,"One Piece",Some(1999),true,1,"One.Piece.1999.S01E01",true,1).unwrap();
+        assert_eq!(dated[0].imdb_id,"tt0388629");
+        // A season only the anime has: the regular series is not eligible.
+        let late=search(&db,"One Piece",None,true,22,"One.Piece.S22E01",true,1).unwrap();
+        assert_eq!(late[0].imdb_id,"tt0388629");
+    }
+
     #[test]
     fn bleach_s01_uses_canonical_title_not_shortened_sequel_aka(){
         let db=Connection::open_in_memory().unwrap();
