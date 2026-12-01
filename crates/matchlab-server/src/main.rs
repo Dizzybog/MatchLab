@@ -1996,14 +1996,25 @@ fn separate_imdb_series(db:&Connection,title:&str,parent:&str,anidb:&str,
     if key.is_empty()||!valid_sid_coordinate(season,episode){return Ok(None);}
     // The matched work itself qualifies when it carries the full title
     // (Pokémon Horizons: The Series S01E05 stays tt26692417:1:5).
-    let result=db.query_row_cached("SELECT t.imdb_id FROM (SELECT DISTINCT imdb_id FROM titles
-            WHERE clean_title=?1 AND type IN ('tvSeries','tvMiniSeries')) t
-        JOIN season_episodes e ON e.imdb_id=t.imdb_id AND e.season=?4 AND e.max_episode>=?5
+    // Tantivy finds the series by exact clean title; SQLite has no index
+    // on titles.clean_title and would scan every IMDb title. Tantivy holds
+    // only rows with a known year (year>0), like every other title lookup.
+    let ids=tantivy_search::title_aliases_exact(db,&key)?.into_iter()
+        .filter(|alias|matches!(alias.media_type.as_str(),"tvSeries"|"tvMiniSeries"))
+        .map(|alias|alias.imdb_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if ids.is_empty(){return Ok(None);}
+    let markers=(5..5+ids.len()).map(|n|format!("?{n}")).collect::<Vec<_>>().join(",");
+    let sql=format!("SELECT t.imdb_id FROM season_episodes t
         LEFT JOIN imdb_ratings r ON r.imdb_id=t.imdb_id
-        WHERE t.imdb_id=?2 OR NOT EXISTS (SELECT 1 FROM anime_series_map m
-            WHERE m.imdb_id=t.imdb_id AND m.anidb_id!=?3)
-        ORDER BY t.imdb_id=?2 DESC,COALESCE(r.num_votes,0) DESC,t.imdb_id LIMIT 1",
-        rusqlite::params![key,parent,anidb,season,episode],|row|row.get::<_,String>(0));
+        WHERE t.imdb_id IN ({markers}) AND t.season=?3 AND t.max_episode>=?4
+          AND (t.imdb_id=?1 OR NOT EXISTS (SELECT 1 FROM anime_series_map m
+            WHERE m.imdb_id=t.imdb_id AND m.anidb_id!=?2))
+        ORDER BY t.imdb_id=?1 DESC,COALESCE(r.num_votes,0) DESC,t.imdb_id LIMIT 1");
+    let mut args:Vec<&dyn rusqlite::ToSql>=vec![&parent,&anidb,&season,&episode];
+    args.extend(ids.iter().map(|id|id as &dyn rusqlite::ToSql));
+    let result=db.prepare(&sql).and_then(|mut stmt|
+        stmt.query_row(rusqlite::params_from_iter(args),|row|row.get::<_,String>(0)));
     match result {
         Ok(id)=>Ok(Some(id)),
         Err(rusqlite::Error::QueryReturnedNoRows|rusqlite::Error::SqliteFailure(..))=>Ok(None),

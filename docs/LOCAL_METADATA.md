@@ -49,15 +49,9 @@ primary keys for IMDb IDs, season boundaries, anime identities, and episode mapp
 The full metadata refresh stages the SQLite database without redundant search indexes,
 builds `episode_lookup_idx` immediately before the Anime-Lists and AniBridge imports
 (which need efficient lookup while they update rows), and creates
-`anime_series_by_anidb`, `episode_by_tvdb`, `episode_by_anidb_order` and
-`titles_by_clean(clean_title,type,imdb_id)` **after bulk ingestion** but **before** `ANALYZE`, integrity checks, Tantivy
+`anime_series_by_anidb`, `episode_by_tvdb`, and `episode_by_anidb_order`
+**after bulk ingestion** but **before** `ANALYZE`, integrity checks, Tantivy
 generation construction, and atomic publication.
-
-`titles_by_clean` is the one secondary index on `titles`. It serves the
-request-time anime check that looks a separate IMDb series up by its clean
-title; without it that query scans every IMDb title and alias (about 0.5–1.2 s
-per affected anime release on the full catalogue). It adds roughly a third to
-the database size (about 0.4 GB on 9.2 M title rows) and takes seconds to build.
 
 The `anime_ids(group_id,type,value)` primary-key index covers runtime anime-ID
 lookup; the old `anime_lookup_idx(type,value)` secondary index is omitted.
