@@ -61,7 +61,8 @@ pub(crate) fn strict_year_matches(requested:i32,candidate_year:i32)->bool{
 fn is_series(t:&str)->bool {t=="tvSeries" || t=="tvMiniSeries"}
 fn allowed(t:&str,series:bool,year:Option<i32>)->bool {
     if series {is_series(t)} else {
-        matches!(t,"movie"|"tvMovie"|"short"|"tvShort"|"tvSpecial") || (year.is_none() && is_series(t))
+        matches!(t,"movie"|"tvMovie"|"short"|"tvShort"|"tvSpecial"|"video"|"tvEpisode")
+            || (year.is_none() && is_series(t))
     }
 }
 fn eligible(db:&Connection,r:&Aka,season:i64)->rusqlite::Result<bool>{
@@ -1329,7 +1330,10 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             distance<=1 || (fit.tier==0 && distance==2 && complete==1)
         });
     }
-    output.sort_by(|a,b|a.0.cmp(&b.0));
+    // Shorts, videos and single episodes only fill in where no film or series
+    // fits: a 36-vote episode never displaces the film it is named after.
+    let extra=|hit:&Match|matches!(hit.media_type.as_str(),"short"|"tvShort"|"video"|"tvEpisode");
+    output.sort_by(|a,b|(extra(&a.1),&a.0).cmp(&(extra(&b.1),&b.0)));
     Ok((output.into_iter().take(limit).map(|(_,m)|m).collect(),exact_only))
 }
 /// A uniquely named AniDB part can use coordinates local to that part.
@@ -2225,6 +2229,26 @@ mod tests{
         assert_eq!(found.len(),1);
         assert_eq!(found[0].imdb_id,"tthigh",
             "lexical cutoff must retain all tied identities for vote ranking");
+    }
+    #[test]
+    fn films_rank_before_shorts_videos_and_episodes_of_the_same_name(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT);
+            INSERT INTO titles VALUES('ttfilm','Fire Saga','firesaga',2020,'movie','',1,0,'movie');
+            INSERT INTO titles VALUES('ttepisode','Fire Saga','firesaga',2020,'movie','',1,0,'tvEpisode');
+            INSERT INTO titles VALUES('ttvideo','Lone Video','lonevideo',2003,'movie','',1,0,'video');
+            INSERT INTO imdb_ratings VALUES('ttfilm',10);
+            INSERT INTO imdb_ratings VALUES('ttepisode',50000);
+            INSERT INTO imdb_ratings VALUES('ttvideo',10);").unwrap();
+        let found=search(&db,"Fire Saga",Some(2020),false,0,"Fire.Saga.2020",false,2).unwrap();
+        assert_eq!(found.iter().map(|m|m.imdb_id.as_str()).collect::<Vec<_>>(),["ttfilm","ttepisode"],
+            "a popular episode never displaces the film of the same name");
+        let found=search(&db,"Lone Video",Some(2003),false,0,"Lone.Video.2003",false,1).unwrap();
+        assert_eq!(found[0].imdb_id,"ttvideo","with no film, a video is matchable");
     }
     #[test]
     fn votes_precede_year_when_release_year_is_missing_even_with_episode_coordinates(){

@@ -42,10 +42,30 @@ then restore the normal 168-hour interval. Do not delete the metadata volume:
 the importer atomically replaces completed snapshots while preserving the
 last usable generation if downloading or indexing fails.
 
+## Which IMDb titles are imported
+
+- `movie`, `tvMovie`, `tvSpecial`, `tvSeries` and `tvMiniSeries` are always
+  imported.
+- `short`, `tvShort`, `video` and `tvEpisode` are imported only when IMDb
+  lists at least one rating vote for them (`title.ratings`). They are matched
+  as films, but rank after every film or series of the same name.
+- `videoGame` and `tvPilot` are never imported.
+- Every primary title, a differing original title, and every `title.akas`
+  alias of an imported work is stored; a title that normalizes to nothing is
+  skipped.
+- Only rows with a start year are searchable, unless the work has at least
+  one rating vote.
+
 ## SQLite index lifecycle
 
 Tantivy handles all title and anime-alias discovery. SQLite maintains relational
 primary keys for IMDb IDs, season boundaries, anime identities, and episode mapping.
+Once the verified Tantivy generation is built, the full refresh drops the IMDb
+`titles` table from the snapshot and compacts it: Tantivy already stores every
+title row, so the published SQLite file shrinks from about 1.2 GB to about 60 MB
+on the full catalogue. Because the snapshot can no longer rebuild its index
+locally, a missing Tantivy generation for such a snapshot schedules a full
+metadata refresh at startup instead.
 The full metadata refresh stages the SQLite database without redundant search indexes,
 builds `episode_lookup_idx` immediately before the Anime-Lists and AniBridge imports
 (which need efficient lookup while they update rows), and creates

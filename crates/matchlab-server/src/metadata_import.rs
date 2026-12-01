@@ -48,11 +48,35 @@ fn finish_relational_indexes(db:&Connection)->rusqlite::Result<()>{
 // Standalone 'import-imdb' keeps a fully indexed database. The full refresh
 // pipeline delays secondary index building until after each data source.
 pub fn import_imdb(target:&Path,basics:&Path,akas:&Path,episodes:&Path)->Result<u64,Box<dyn Error>>{
-    import_imdb_with_index_plan(target,basics,akas,episodes,true)
+    import_imdb_with_index_plan(target,basics,akas,episodes,true,None)
+}
+/// IMDb IDs with at least one rating vote. Without a ratings file, none.
+fn voted_ids(ratings:Option<&Path>)->Result<std::collections::HashSet<String>,Box<dyn Error>>{
+    let mut voted=std::collections::HashSet::new();
+    let Some(ratings)=ratings else{return Ok(voted)};
+    let mut input=reader(ratings)?;
+    let headers=input.headers()?.clone();
+    let (id,votes)=(col(&headers,"tconst")?,col(&headers,"numVotes")?);
+    for row in input.records(){
+        let r=row?;
+        if r.len()!=headers.len(){continue;}
+        if r.get(votes).and_then(|v|v.parse::<i64>().ok()).is_some_and(|v|v>0){
+            voted.insert(r.get(id).unwrap_or("").to_owned());
+        }
+    }
+    Ok(voted)
+}
+/// Films and series are always imported. Shorts, videos and single episodes
+/// are imported only when IMDb users have voted on them.
+fn imported_type(kind:&str,voted:bool)->bool{
+    matches!(kind,"movie"|"tvMovie"|"tvSpecial"|"tvSeries"|"tvMiniSeries")
+        || (voted && matches!(kind,"short"|"tvShort"|"video"|"tvEpisode"))
 }
 fn import_imdb_with_index_plan(
-    target:&Path,basics:&Path,akas:&Path,episodes:&Path,complete_indexes:bool
+    target:&Path,basics:&Path,akas:&Path,episodes:&Path,complete_indexes:bool,
+    ratings:Option<&Path>,
 )->Result<u64,Box<dyn Error>>{
+    let voted=voted_ids(ratings)?;
     let parent=target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -104,8 +128,8 @@ fn import_imdb_with_index_plan(
                     continue;
                 }
                 let t=r.get(kind).unwrap_or("");
-                if !matches!(t,"movie"|"tvMovie"|"tvSpecial"|"tvSeries"|"tvMiniSeries"){continue}
                 let id=r.get(id).unwrap_or("");
+                if !imported_type(t,voted.contains(id)){continue}
                 let yr=r.get(year).unwrap_or("").parse::<i32>().unwrap_or(0);
                 let category=if t=="tvSeries"||t=="tvMiniSeries"{"series"}else{"movie"};
                 let primary_title=r.get(primary).unwrap_or("");
@@ -1055,7 +1079,7 @@ pub fn refresh_from_files_with_ratings(
     let stage=parent.join(format!(".matchlab-full-{}-{stamp}.sqlite3",std::process::id()));
     let result=(||{
         tracing::info!("metadata refresh: importing IMDb datasets");
-        let imdb=import_imdb_with_index_plan(&stage,basics,akas,episodes,false)?;
+        let imdb=import_imdb_with_index_plan(&stage,basics,akas,episodes,false,ratings)?;
         if let Some(ratings)=ratings {import_ratings(&stage,ratings)?;}
         tracing::info!("metadata refresh: importing animeApi");
         let links=import_animeapi(&stage,animeapi)?;
@@ -1130,6 +1154,16 @@ pub fn refresh_from_files_with_ratings(
                 &stage,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             crate::tantivy_search::prepare(&staged_db,target)
                 .map_err(|e|format!("staged Tantivy index failed: {e}"))?;
+        }
+        // The verified Tantivy generation now holds every title row; SQLite
+        // keeps only relational data (about 1 GB less on the full catalogue).
+        {
+            let db=Connection::open(&stage)?;
+            tracing::info!("metadata refresh: dropping SQLite titles now held by Tantivy");
+            let started=Instant::now();
+            db.execute_batch("DROP TABLE titles; VACUUM;")?;
+            tracing::info!(elapsed_seconds=started.elapsed().as_secs_f64(),
+                "metadata refresh: compacted SQLite snapshot");
         }
         // Persist the completed staging file before atomically publishing it.
         File::open(&stage)?.sync_all()?;
@@ -1516,6 +1550,53 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]
+    fn voted_extra_types_and_yearless_works_become_searchable(){
+        let folder=std::env::temp_dir().join(format!("matchlab-voted-{}-{}",
+            std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&folder).unwrap();
+        let input=|name:&str,contents:&str|{
+            let file=folder.join(name);
+            fs::write(&file,contents).unwrap();
+            file
+        };
+        let basics=input("basics.tsv","tconst\ttitleType\tprimaryTitle\toriginalTitle\tstartYear\n\
+            tt1234567\ttvSeries\tExample Show\tExample Show\t2020\n\
+            tt0000001\tshort\tVoted Short\tVoted Short\t2001\n\
+            tt0000002\tshort\tSilent Short\tSilent Short\t2001\n\
+            tt0000003\tvideo\tVoted Video\tVoted Video\t2002\n\
+            tt0000004\ttvEpisode\tVoted Episode\tVoted Episode\t2003\n\
+            tt0000005\tvideoGame\tVoted Game\tVoted Game\t2004\n\
+            tt0000006\tmovie\tYearless Voted\tYearless Voted\t\\N\n\
+            tt0000007\tmovie\tYearless Silent\tYearless Silent\t\\N\n");
+        let akas=input("akas.tsv","titleId\tordering\ttitle\tregion\tisOriginalTitle\n\
+            tt1234567\t1\tExample Show\tUS\t1\n");
+        let episodes=input("episodes.tsv","parentTconst\tseasonNumber\tepisodeNumber\n\
+            tt1234567\t1\t2\n");
+        let ratings=input("ratings.tsv","tconst\taverageRating\tnumVotes\n\
+            tt0000001\t7.0\t5\ntt0000002\t7.0\t0\ntt0000003\t7.0\t5\n\
+            tt0000004\t7.0\t5\ntt0000005\t7.0\t5\ntt0000006\t7.0\t5\n");
+        let animeapi=input("animeapi.tsv","imdb\tanidb\tthetvdb\ttrakt_season\n\
+            tt1234567\t123\t456\t1\n");
+        let animelists=input("anime-list.xml",
+            "<anime-list><anime anidbid=\"123\" tvdbid=\"456\" imdbid=\"tt1234567\" \
+                defaulttvdbseason=\"1\" episodeoffset=\"0\"></anime></anime-list>");
+        let titles=input("anidb-titles.xml",
+            "<animetitles><anime aid=\"123\"><title type=\"main\" xml:lang=\"en\">Example Show</title></anime></animetitles>");
+        let db_path=folder.join("metadata.sqlite3");
+        refresh_from_files_with_ratings(&db_path,&basics,&akas,&episodes,
+            &animeapi,&animelists,&titles,Some(&ratings),None).unwrap();
+        let db=Connection::open(&db_path).unwrap();
+        let ids=["tt0000001","tt0000002","tt0000003","tt0000004","tt0000005","tt0000006","tt0000007"]
+            .map(str::to_owned);
+        let found=crate::tantivy_search::titles_by_ids(&db,&ids).unwrap().into_iter()
+            .map(|t|t.imdb_id).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(),
+            ["tt0000001","tt0000003","tt0000004","tt0000006"],
+            "voted short/video/episode and a voted yearless film; no unvoted extras, games or yearless");
+        drop(db);
+        let _=fs::remove_dir_all(&folder);
+    }
+    #[test]
     fn full_refresh_publishes_all_required_indexes_after_aggregation(){
         let folder=std::env::temp_dir().join(format!(
             "matchlab-index-refresh-{}-{}",
@@ -1554,6 +1635,11 @@ mod tests {
         assert!(indexes.contains(&"anime_series_by_anidb".to_owned()));
         assert!(!indexes.contains(&"anime_lookup_idx".to_owned()));
         assert!(indexes.iter().all(|name|!name.starts_with("titles_")));
+        let has_titles:i64=db.query_row("SELECT count(*) FROM sqlite_master WHERE name='titles'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(has_titles,0,"the published snapshot leaves titles to Tantivy");
+        let titles=crate::tantivy_search::titles_by_ids(&db,&["tt1234567".to_owned()]).unwrap();
+        assert!(titles.iter().any(|t|t.title=="Example Show"),"Tantivy still serves the titles");
         let aliases:i64=db.query_row("SELECT COUNT(*) FROM anime_series_map",[],|r|r.get(0)).unwrap();
         assert!(aliases>0);
         let marker:i64=db.query_row("SELECT COUNT(*) FROM metadata_state WHERE source=?1",

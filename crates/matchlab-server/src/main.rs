@@ -2123,10 +2123,10 @@ fn strict_anime_imdb_year_eligible(
     let Some(imdb)=anime.get("imdb_id").and_then(Value::as_str)else{
         return false;
     };
-    db.query_row_cached("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
-        rusqlite::params![imdb,year-imdb_matcher::STRICT_YEAR_WINDOW,
-            year+imdb_matcher::STRICT_YEAR_WINDOW],|row|row.get::<_,bool>(0))
-        .unwrap_or(false)
+    // Tantivy holds the title rows; a published snapshot has no SQLite titles.
+    let window=year-imdb_matcher::STRICT_YEAR_WINDOW..=year+imdb_matcher::STRICT_YEAR_WINDOW;
+    tantivy_search::titles_by_ids(db,&[imdb.to_owned()])
+        .is_ok_and(|rows|rows.iter().any(|title|window.contains(&title.year)))
 }
 
 fn filter_request_imdb_candidates(
@@ -4179,6 +4179,15 @@ fn match_generations(db_path:&PathBuf)->(Option<String>,Option<String>){
     (namespace,fingerprint)
 }
 
+/// A published snapshot drops `titles` once Tantivy holds them, so a
+/// missing index generation can only be rebuilt from freshly imported data.
+fn index_needs_fresh_metadata(db:&Connection)->bool{
+    let has_titles=db.query_row_cached(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='titles'",
+        [],|row|row.get::<_,i64>(0)).is_ok();
+    !has_titles && !tantivy_search::index_ready(db)
+}
+
 fn history_details_with_request(mut details:Value,req:&MatchRequest,policy:MatchPolicy)->Value{
     if let Some(record)=details.as_object_mut(){
         // Both keys must be present: explicit null means the new event had
@@ -4764,6 +4773,10 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
                         tracing::info!("episode-mapping pipeline changed; scheduling full metadata refresh");
                         return None;
                     }
+                    if index_needs_fresh_metadata(&db) {
+                        tracing::info!("Tantivy index missing for a title-less snapshot; scheduling full metadata refresh");
+                        return None;
+                    }
                     value.parse::<u64>().ok()
                 }).await.ok().flatten();
                 let now=std::time::SystemTime::now()
@@ -4971,6 +4984,28 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_less_snapshot_without_index_needs_fresh_metadata(){
+        let folder=std::env::temp_dir().join(format!("matchlab-titleless-{}-{}",
+            std::process::id(),std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("metadata.sqlite3");
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE metadata_state(source TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL,row_count INTEGER NOT NULL);
+            INSERT INTO metadata_state VALUES('tantivy_generation','v3-test',0);").unwrap();
+        assert!(index_needs_fresh_metadata(&db),"no titles and no index");
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT)").unwrap();
+        assert!(!index_needs_fresh_metadata(&db),"titles can rebuild the index locally");
+        db.execute_batch("DROP TABLE titles").unwrap();
+        let generation=PathBuf::from(format!("{}.tantivy",path.display())).join("schema7-v3-test");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(generation.join(".matchlab-complete"),"").unwrap();
+        assert!(!index_needs_fresh_metadata(&db),"the published index is ready");
+        drop(db);
+        let _=std::fs::remove_dir_all(folder);
+    }
     #[test]
     fn final_match_cache_namespaces_are_strictly_policy_separated(){
         let key="v3-metadata-123";
