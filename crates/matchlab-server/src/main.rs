@@ -340,9 +340,26 @@ fn open_db(path: &PathBuf) -> rusqlite::Result<PooledDb> {
         let value: String = ctx.get(0)?;
         Ok(value.chars().rev().collect::<String>())
     })?;
+    // Pooled connections keep their compiled statements: a match request runs
+    // well over the default 16 distinct static queries.
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     // A file that changed while it was being opened is not reused.
     let file=file.filter(|before|db_file(path).as_ref()==Some(before));
     Ok(PooledDb{conn:Some(conn),file})
+}
+const STATEMENT_CACHE_CAPACITY:usize=256;
+/// `query_row` through the connection's statement cache: same rows, same
+/// errors, but the SQL is compiled once per pooled connection. Only for
+/// static SQL; dynamic `IN (?,…)` text would just churn the cache.
+pub(crate) trait CachedQuery {
+    fn query_row_cached<T,P,F>(&self,sql:&str,params:P,f:F)->rusqlite::Result<T>
+    where P:rusqlite::Params,F:FnOnce(&rusqlite::Row<'_>)->rusqlite::Result<T>;
+}
+impl CachedQuery for Connection {
+    fn query_row_cached<T,P,F>(&self,sql:&str,params:P,f:F)->rusqlite::Result<T>
+    where P:rusqlite::Params,F:FnOnce(&rusqlite::Row<'_>)->rusqlite::Result<T>{
+        self.prepare_cached(sql)?.query_row(params,f)
+    }
 }
 
 #[derive(Default)]
@@ -542,7 +559,7 @@ enum MappedSeasonOne {Ends(i64),OpenEnded,Unmapped}
 
 /// Where the mapping's (TVDB) season 1 of an IMDb series' anime ends.
 fn mapped_season_one_end(db:&Connection,imdb:&str)->Result<MappedSeasonOne,String>{
-    let rows=db.prepare("SELECT m.end,m.offset FROM episode_map m
+    let rows=db.prepare_cached("SELECT m.end,m.offset FROM episode_map m
             JOIN (SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1) l
                 ON l.anidb_id=m.anidb_id
             WHERE m.anidb_season>0 AND m.tvdb_season=1 AND TRIM(m.map)=''")
@@ -562,7 +579,7 @@ fn mapped_season_one_end(db:&Connection,imdb:&str)->Result<MappedSeasonOne,Strin
 /// Where a later AniDB work of an IMDb series starts in its absolute
 /// numbering (Bleach: Thousand-Year Blood War: 366), when that is unique.
 fn anidb_absolute_offset(db:&Connection,imdb:&str,anidb:&str)->Result<Option<i64>,String>{
-    let offsets=db.prepare("SELECT DISTINCT e.offset FROM episode_map e
+    let offsets=db.prepare_cached("SELECT DISTINCT e.offset FROM episode_map e
             JOIN anime_series_map l ON l.tvdb_id=e.tvdb_id AND l.imdb_id=?1
             WHERE e.anidb_id=?2 AND e.anidb_season=1 AND e.tvdb_season=-1 AND e.offset>0")
         .and_then(|mut stmt|stmt.query_map(rusqlite::params![imdb,anidb],|row|row.get::<_,i64>(0))?
@@ -644,7 +661,7 @@ fn verified_ordinary_imdb_episode_range(
         || imdb_matcher::clean_title(matched_title)!=release_key {
         return Ok(None);
     }
-    let max_season:Option<i64>=db.query_row(
+    let max_season:Option<i64>=db.query_row_cached(
         "SELECT max_season FROM seasons WHERE imdb_id=?1",
         [imdb],|row|row.get(0)
     ).optional().map_err(|e|e.to_string())?;
@@ -660,7 +677,7 @@ fn verified_ordinary_imdb_episode_range(
     // A linked AniDB identity indicates a potentially absolute episode
     // numbering system. Preserve the crosswalk's authority, even if its
     // mapping is incomplete or temporarily missing.
-    let anime_link:i64=db.query_row(
+    let anime_link:i64=db.query_row_cached(
         "SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
             OR EXISTS(SELECT 1 FROM anime_ids
                 WHERE group_id=?1 AND type='anidb')",
@@ -721,13 +738,13 @@ fn verified_first_year_anime_imdb_batch(
     }
     // Only full S01 packs are eligible. Crosswalk fragments must remain
     // unresolved instead of being overwritten by an unrelated IMDb count.
-    let exact_first_season:Option<(i64,i64)>=db.query_row(
+    let exact_first_season:Option<(i64,i64)>=db.query_row_cached(
         "SELECT episode_count,max_episode FROM season_episodes
           WHERE imdb_id=?1 AND season=1",
         [imdb],|row|Ok((row.get(0)?,row.get(1)?))
     ).optional().map_err(|e|e.to_string())?;
     if exact_first_season!=Some((end,end)){return Ok(None);}
-    let linked:i64=db.query_row(
+    let linked:i64=db.query_row_cached(
         "SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
           OR EXISTS(SELECT 1 FROM anime_ids
                     WHERE group_id=?1 AND type='anidb')",
@@ -813,7 +830,7 @@ fn complete_imdb_absolute_episode(
     db:&Connection,imdb:&str,absolute:i64,
 )->Result<Option<(i64,i64)>,String>{
     if !(2..=99_999).contains(&absolute){return Ok(None);}
-    let mut stmt=db.prepare("SELECT season,episode_count,max_episode
+    let mut stmt=db.prepare_cached("SELECT season,episode_count,max_episode
         FROM season_episodes WHERE imdb_id=?1 AND season>0 ORDER BY season")
         .map_err(|e|e.to_string())?;
     let rows=stmt.query_map([imdb],|row|Ok((
@@ -923,7 +940,7 @@ fn verified_unmapped_anime_absolute_episode(
         // ownership hint, not proof that all absolute episodes belong to
         // IMDb S01. A finite or explicit S01 map is higher-quality evidence
         // and must never be overridden by arithmetic.
-        let weak_default_only:i64=db.query_row(
+        let weak_default_only:i64=db.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM anime_series_map l
                  JOIN episode_map m ON m.anidb_id=l.anidb_id
                    AND (l.tvdb_id='' OR m.tvdb_id=l.tvdb_id)
@@ -943,7 +960,7 @@ fn verified_unmapped_anime_absolute_episode(
     // If the target IMDb season has an AniDB map, it must positively resolve
     // this episode. A partial, ambiguous or contradictory map is not a
     // license to infer an unverified coordinate.
-    let mapped_season_exists:i64=db.query_row(
+    let mapped_season_exists:i64=db.query_row_cached(
         "SELECT EXISTS(SELECT 1 FROM anime_series_map l
             JOIN episode_map m ON m.anidb_id=l.anidb_id
                 OR (l.tvdb_id<>'' AND m.tvdb_id=l.tvdb_id)
@@ -970,7 +987,7 @@ fn verified_unmapped_anime_absolute_episode(
             // Different AniDB work: a true season-specific, finite source
             // crosswalk may identify the correct local episode. A weak
             // open-ended default or same-TVDB association is not enough.
-            let bounded:i64=db.query_row(
+            let bounded:i64=db.query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM episode_map m
                     JOIN anime_series_map l ON l.tvdb_id=m.tvdb_id
                     WHERE l.imdb_id=?1 AND l.tvdb_id<>'' AND m.tvdb_id<>''
@@ -985,7 +1002,7 @@ fn verified_unmapped_anime_absolute_episode(
             // directly linked work is the ONLY one mapped to it and starts
             // it at episode one; IMDb's complete season counts, checked
             // above, bound the episode.
-            let sole_season_starter:i64=db.query_row(
+            let sole_season_starter:i64=db.query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM anime_series_map l
                         JOIN episode_map m ON m.anidb_id=l.anidb_id
                         WHERE l.imdb_id=?1 AND l.anidb_id=?2
@@ -1039,7 +1056,7 @@ fn official_numbering_after_prologue(
         winner["imdb_id"].as_str().map(str::to_owned),winner["season"].as_i64(),
         winner.pointer("/anime/anidb_id").and_then(Value::as_str).map(str::to_owned),
     )else{return Ok(())};
-    let regular_end:Option<i64>=db.query_row(
+    let regular_end:Option<i64>=db.query_row_cached(
         "SELECT regular.end FROM episode_map regular
          JOIN episode_map prologue ON prologue.anidb_id=regular.anidb_id
          WHERE regular.anidb_id=?1 AND regular.anidb_season=1
@@ -1208,7 +1225,7 @@ fn reconcile_series_coordinates(
 /// S1 from episode 1): Gintama → 3468.
 fn series_start_work(db:&Connection,winner:&Value)->Result<Option<String>,String>{
     let imdb=winner["imdb_id"].as_str().unwrap_or_default();
-    let ids=match db.prepare("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")
+    let ids=match db.prepare_cached("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")
         .and_then(|mut stmt|stmt.query_map([imdb],|row|row.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()) {
         Ok(ids)=>ids,
@@ -1272,7 +1289,7 @@ fn named_part_coordinate(db:&Connection,winner:&Value,parsed:&serde_json::Map<St
 fn anidb_title_is(db:&Connection,anidb:&str,title:&str)->Result<bool,String>{
     let clean=imdb_matcher::clean_title(title);
     if clean.is_empty(){return Ok(false);}
-    match db.query_row("SELECT EXISTS(SELECT 1 FROM anidb_titles WHERE anidb_id=?1 AND clean_title=?2)",
+    match db.query_row_cached("SELECT EXISTS(SELECT 1 FROM anidb_titles WHERE anidb_id=?1 AND clean_title=?2)",
         rusqlite::params![anidb,clean],|row|row.get::<_,bool>(0)) {
         Ok(found)=>Ok(found),
         Err(rusqlite::Error::SqliteFailure(..))=>Ok(false),
@@ -1550,7 +1567,7 @@ fn reconcile_series_coordinates_inner(
                 let target_season=season.unwrap_or(1);
                 let imdb_max=season_episode_end(db,&imdb,target_season)?;
                 let unverified_anime=if has_anime && imdb_max.is_none() {
-                    db.query_row(
+                    db.query_row_cached(
                         "SELECT EXISTS(SELECT 1 FROM anime_series_map l
                            JOIN episode_map m ON m.anidb_id=l.anidb_id
                            WHERE l.imdb_id=?1 AND m.tvdb_season=?2)",
@@ -1718,7 +1735,7 @@ fn mapping_coverage(db:&Connection,anidb:&str,season:i64,anime_episode:Option<i6
     ->Result<MappingCoverage,String>{
     let Some(anime_episode)=anime_episode.filter(|episode|*episode>0) else{return Ok(MappingCoverage::Bounded)};
     if anidb.is_empty(){return Ok(MappingCoverage::Bounded);}
-    let rows=db.prepare("SELECT start,end,TRIM(map) FROM episode_map
+    let rows=db.prepare_cached("SELECT start,end,TRIM(map) FROM episode_map
             WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season=?2")
         .and_then(|mut stmt|stmt.query_map(rusqlite::params![anidb,season],
             |row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?)))?
@@ -1735,7 +1752,7 @@ fn mapping_coverage(db:&Connection,anidb:&str,season:i64,anime_episode:Option<i6
     // An open-ended row lasts until the mapping starts a later season of
     // the same TVDB series (Bungou Stray Dogs: TVDB S1 ends where AniDB
     // 14230 starts S2). Past that, the episode is not covered.
-    let closed=db.query_row("SELECT EXISTS(SELECT 1 FROM episode_map own
+    let closed=db.query_row_cached("SELECT EXISTS(SELECT 1 FROM episode_map own
             JOIN episode_map later ON later.tvdb_id=own.tvdb_id
             WHERE own.anidb_id=?1 AND own.tvdb_season=?2
                 AND later.anidb_season>0 AND later.tvdb_season>?2)",
@@ -1752,7 +1769,7 @@ fn mapping_coverage(db:&Connection,anidb:&str,season:i64,anime_episode:Option<i6
 /// IMDb counts. Seasons either side does not know are no evidence.
 fn tvdb_seasons_before_match_imdb(db:&Connection,imdb:&str,season:i64)->Result<bool,String>{
     let counts=imdb_episode_counts(db,imdb)?;
-    let rows=db.prepare("SELECT m.tvdb_season,MAX(m.end+m.offset) FROM episode_map m
+    let rows=db.prepare_cached("SELECT m.tvdb_season,MAX(m.end+m.offset) FROM episode_map m
             JOIN (SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1) l
                 ON l.anidb_id=m.anidb_id
             WHERE m.anidb_season>0 AND m.tvdb_season BETWEEN 1 AND ?2-1 AND TRIM(m.map)=''
@@ -1775,7 +1792,7 @@ fn tvdb_seasons_before_match_imdb(db:&Connection,imdb:&str,season:i64)->Result<b
 /// series. A season just past IMDb's last (a newly aired one, Bleach S17)
 /// and a series IMDb keeps in one season (One Piece S22) are kept.
 fn season_beyond_imdb(db:&Connection,imdb:&str,season:i64)->Result<bool,String>{
-    match db.query_row("SELECT MAX(last) FROM (
+    match db.query_row_cached("SELECT MAX(last) FROM (
             SELECT MAX(season) AS last FROM season_episodes WHERE imdb_id=?1
             UNION ALL SELECT MAX(max_season) FROM seasons WHERE imdb_id=?1)",[imdb],
         |row|row.get::<_,Option<i64>>(0)) {
@@ -1794,13 +1811,13 @@ fn imdb_lacks_remapped_season(db:&Connection,imdb:&str,season:i64,parsed_season:
     if parsed_season==Some(season){return Ok(false);}
     // IMDb's known season count decides first: episode details can be
     // missing for seasons IMDb does list.
-    match db.query_row("SELECT MAX(max_season) FROM seasons WHERE imdb_id=?1",[imdb],
+    match db.query_row_cached("SELECT MAX(max_season) FROM seasons WHERE imdb_id=?1",[imdb],
         |row|row.get::<_,Option<i64>>(0)){
         Ok(Some(known)) if known>0=>return Ok(season>known),
         Ok(_)|Err(rusqlite::Error::QueryReturnedNoRows|rusqlite::Error::SqliteFailure(..))=>{},
         Err(error)=>return Err(error.to_string()),
     }
-    let counts=db.query_row(
+    let counts=db.query_row_cached(
         "SELECT COUNT(*),COALESCE(SUM(season=?2),0) FROM season_episodes WHERE imdb_id=?1",
         rusqlite::params![imdb,season],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)));
     match counts {
@@ -1851,7 +1868,7 @@ fn imdb_numbering(db:&Connection,winner:&Value,parsed:&serde_json::Map<String,Va
 /// Mapped (IMDb season, episode, AniDB absolute episode) points of one
 /// AniDB work: the first and last episode of every bounded mapping row.
 fn mapping_points(db:&Connection,anidb:&str)->Result<Vec<(i64,i64,i64)>,String>{
-    let rows=db.prepare("SELECT tvdb_season,start,end,offset FROM episode_map
+    let rows=db.prepare_cached("SELECT tvdb_season,start,end,offset FROM episode_map
             WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season>0 AND start>0 AND TRIM(map)=''")
         .and_then(|mut stmt|stmt.query_map([anidb],|row|Ok((row.get::<_,i64>(0)?,
             row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?)))?
@@ -1872,7 +1889,7 @@ fn mapping_points(db:&Connection,anidb:&str)->Result<Vec<(i64,i64,i64)>,String>{
 
 /// IMDb episode counts per season (season 0 excluded).
 fn imdb_episode_counts(db:&Connection,imdb:&str)->Result<std::collections::BTreeMap<i64,i64>,String>{
-    let rows=db.prepare("SELECT season,episode_count FROM season_episodes
+    let rows=db.prepare_cached("SELECT season,episode_count FROM season_episodes
             WHERE imdb_id=?1 AND season>0 AND episode_count>0")
         .and_then(|mut stmt|stmt.query_map([imdb],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>());
@@ -1925,7 +1942,7 @@ fn anidb_from_imdb(db:&Connection,imdb:&str,season:i64,episode:i64)
     ->Result<Option<(String,i64)>,String>{
     let counts=imdb_episode_counts(db,imdb)?;
     if !counts.get(&season).is_some_and(|count|episode<=*count){return Ok(None);}
-    let ids:Vec<String>=match db.prepare("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")
+    let ids:Vec<String>=match db.prepare_cached("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")
         .and_then(|mut stmt|stmt.query_map([imdb],|row|row.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()){
         Ok(ids)=>ids,
@@ -1961,7 +1978,7 @@ fn anidb_from_imdb(db:&Connection,imdb:&str,season:i64,episode:i64)
 
 /// The AniDB work whose numbering begins the series (TVDB S1 from 1).
 fn starts_series(db:&Connection,anidb:&str)->Result<bool,String>{
-    match db.query_row("SELECT EXISTS(SELECT 1 FROM episode_map WHERE anidb_id=?1
+    match db.query_row_cached("SELECT EXISTS(SELECT 1 FROM episode_map WHERE anidb_id=?1
             AND anidb_season>0 AND tvdb_season=1 AND start<=1)",[anidb],|row|row.get::<_,i64>(0)){
         Ok(found)=>Ok(found==1),
         Err(rusqlite::Error::SqliteFailure(..))=>Ok(false),
@@ -1979,14 +1996,25 @@ fn separate_imdb_series(db:&Connection,title:&str,parent:&str,anidb:&str,
     if key.is_empty()||!valid_sid_coordinate(season,episode){return Ok(None);}
     // The matched work itself qualifies when it carries the full title
     // (Pokémon Horizons: The Series S01E05 stays tt26692417:1:5).
-    let result=db.query_row("SELECT t.imdb_id FROM (SELECT DISTINCT imdb_id FROM titles
-            WHERE clean_title=?1 AND type IN ('tvSeries','tvMiniSeries')) t
-        JOIN season_episodes e ON e.imdb_id=t.imdb_id AND e.season=?4 AND e.max_episode>=?5
+    // Tantivy finds the series by exact clean title; SQLite has no index
+    // on titles.clean_title and would scan every IMDb title. Tantivy holds
+    // only rows with a known year (year>0), like every other title lookup.
+    let ids=tantivy_search::title_aliases_exact(db,&key)?.into_iter()
+        .filter(|alias|matches!(alias.media_type.as_str(),"tvSeries"|"tvMiniSeries"))
+        .map(|alias|alias.imdb_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if ids.is_empty(){return Ok(None);}
+    let markers=(5..5+ids.len()).map(|n|format!("?{n}")).collect::<Vec<_>>().join(",");
+    let sql=format!("SELECT t.imdb_id FROM season_episodes t
         LEFT JOIN imdb_ratings r ON r.imdb_id=t.imdb_id
-        WHERE t.imdb_id=?2 OR NOT EXISTS (SELECT 1 FROM anime_series_map m
-            WHERE m.imdb_id=t.imdb_id AND m.anidb_id!=?3)
-        ORDER BY t.imdb_id=?2 DESC,COALESCE(r.num_votes,0) DESC,t.imdb_id LIMIT 1",
-        rusqlite::params![key,parent,anidb,season,episode],|row|row.get::<_,String>(0));
+        WHERE t.imdb_id IN ({markers}) AND t.season=?3 AND t.max_episode>=?4
+          AND (t.imdb_id=?1 OR NOT EXISTS (SELECT 1 FROM anime_series_map m
+            WHERE m.imdb_id=t.imdb_id AND m.anidb_id!=?2))
+        ORDER BY t.imdb_id=?1 DESC,COALESCE(r.num_votes,0) DESC,t.imdb_id LIMIT 1");
+    let mut args:Vec<&dyn rusqlite::ToSql>=vec![&parent,&anidb,&season,&episode];
+    args.extend(ids.iter().map(|id|id as &dyn rusqlite::ToSql));
+    let result=db.prepare(&sql).and_then(|mut stmt|
+        stmt.query_row(rusqlite::params_from_iter(args),|row|row.get::<_,String>(0)));
     match result {
         Ok(id)=>Ok(Some(id)),
         Err(rusqlite::Error::QueryReturnedNoRows|rusqlite::Error::SqliteFailure(..))=>Ok(None),
@@ -1996,7 +2024,7 @@ fn separate_imdb_series(db:&Connection,title:&str,parent:&str,anidb:&str,
 
 fn season_episode_end(db:&Connection,imdb:&str,season:i64)->Result<Option<i64>,String>{
     if !(1..=9999).contains(&season){return Ok(None);}
-    match db.query_row("SELECT max_episode FROM season_episodes
+    match db.query_row_cached("SELECT max_episode FROM season_episodes
         WHERE imdb_id=?1 AND season=?2",rusqlite::params![imdb,season],
         |row|row.get::<_,i64>(0)){
         Ok(n) if valid_sid_coordinate(season,n)&&n>0=>Ok(Some(n)),
@@ -2095,7 +2123,7 @@ fn strict_anime_imdb_year_eligible(
     let Some(imdb)=anime.get("imdb_id").and_then(Value::as_str)else{
         return false;
     };
-    db.query_row("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
+    db.query_row_cached("SELECT EXISTS(SELECT 1 FROM titles WHERE imdb_id=?1 AND year BETWEEN ?2 AND ?3)",
         rusqlite::params![imdb,year-imdb_matcher::STRICT_YEAR_WINDOW,
             year+imdb_matcher::STRICT_YEAR_WINDOW],|row|row.get::<_,bool>(0))
         .unwrap_or(false)
@@ -2141,7 +2169,7 @@ fn filter_request_imdb_candidates(
     // Keep the low-overhead scalar path for the usual tiny shortlist.
     if filtered.len()<=4 {
         filtered.retain(|candidate|
-            db.query_row("SELECT max_season FROM seasons WHERE imdb_id=?1",
+            db.query_row_cached("SELECT max_season FROM seasons WHERE imdb_id=?1",
                 [&candidate.imdb_id],|row|row.get::<_,i64>(0))
                 .is_ok_and(|max|max>=end));
         return filtered;
@@ -2347,7 +2375,7 @@ fn separate_series_asid(db:&Connection,winner:&mut Value,
         winner["season"].as_i64(),winner["episode"].as_i64()) else{return Ok(())};
     if !metadata_import::valid_imdb_id(&imdb)
         || winner["sid"].as_str()!=Some(format!("{imdb}:1:{episode}").as_str()){return Ok(());}
-    let linked:i64=db.query_row("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
+    let linked:i64=db.query_row_cached("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
         OR EXISTS(SELECT 1 FROM anime_ids WHERE group_id=?1 AND type='anidb')",[&imdb],|r|r.get(0))
         .unwrap_or(1);
     if linked!=0{return Ok(());}
@@ -2378,7 +2406,7 @@ fn anidb_related_to_selected_imdb(
 )->Result<bool,String>{
     let Some(imdb)=winner["imdb_id"].as_str()else{return Ok(false)};
     if !metadata_import::valid_imdb_id(imdb){return Ok(false);}
-    let link:i64=db.query_row("SELECT
+    let link:i64=db.query_row_cached("SELECT
         EXISTS(SELECT 1 FROM anime_series_map
                WHERE imdb_id=?1 AND anidb_id=?2)
         OR EXISTS(SELECT 1 FROM anime_ids
@@ -2405,7 +2433,7 @@ fn drop_unlinked_anidb(db:&Connection,winner:&mut Value,
     let linked=|winner:&Value,anidb:&str|->Result<bool,String>{
         if anidb_related_to_selected_imdb(db,winner,anidb)?{return Ok(true);}
         let (Some(season),Some(episode))=(season,episode)else{return Ok(false)};
-        let parents=db.prepare("SELECT DISTINCT imdb_id FROM anime_series_map WHERE anidb_id=?1")
+        let parents=db.prepare_cached("SELECT DISTINCT imdb_id FROM anime_series_map WHERE anidb_id=?1")
             .and_then(|mut stmt|stmt.query_map([anidb],|row|row.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|e|e.to_string())?;
@@ -2481,7 +2509,7 @@ fn selected_is_anime(db_path:&PathBuf,selected:Option<&Value>)->Result<bool,Stri
     let Some(imdb)=winner["imdb_id"].as_str()else{return Ok(false)};
     if !metadata_import::valid_imdb_id(imdb){return Ok(false);}
     let db=open_db(db_path).map_err(|e|e.to_string())?;
-    let linked:i64=db.query_row("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
+    let linked:i64=db.query_row_cached("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
         OR EXISTS(SELECT 1 FROM anime_ids WHERE group_id=?1 AND type='anidb')",[imdb],
         |row|row.get(0)).map_err(|e|e.to_string())?;
     Ok(linked!=0)
@@ -3318,7 +3346,7 @@ fn diagnose_with_policy_mode(
     let anime=anime.filter(|a|{
         season_range.is_none_or(|(_,end)|{
             a["imdb_id"].as_str().is_some_and(|id|
-                db.query_row("SELECT max_season FROM seasons WHERE imdb_id=?1",
+                db.query_row_cached("SELECT max_season FROM seasons WHERE imdb_id=?1",
                     [id],|row|row.get::<_,i64>(0))
                     .is_ok_and(|max|max>=end))
         })
@@ -3677,7 +3705,7 @@ fn diagnose_with_policy_mode(
                     // Only infer a missing season if IMDb knows the series
                     // has exactly one season. Never guess season 1 for a
                     // long-running anime or a generic folder title.
-                    let max=db.query_row("SELECT max_season FROM seasons
+                    let max=db.query_row_cached("SELECT max_season FROM seasons
                         WHERE imdb_id=?1",[&imdb_id],|row|row.get::<_,i64>(0))
                         .optional().map_err(|e|e.to_string())?;
                     (max==Some(1)).then_some(1)
@@ -3697,7 +3725,7 @@ fn diagnose_with_policy_mode(
                     // the optional anime_ids enrichment is absent or stale.
                     // Query by selected IMDb ID, never by ambiguous title;
                     // the actual range still needs fully verified mappings.
-                    let has_anime=linked_anime || exact_anime || db.query_row(
+                    let has_anime=linked_anime || exact_anime || db.query_row_cached(
                         "SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)",
                         [&imdb_id],|row|row.get::<_,i64>(0))
                         .map_err(|e|e.to_string())? != 0;
@@ -4027,7 +4055,7 @@ fn later_cour_in_imdb_season(
     if !season_episode_end(db,imdb,season)?.is_some_and(|last|episode<=last){
         return Ok(None);
     }
-    let mut stmt=db.prepare("SELECT DISTINCT m.anidb_id,m.offset,m.start,m.end
+    let mut stmt=db.prepare_cached("SELECT DISTINCT m.anidb_id,m.offset,m.start,m.end
         FROM anime_series_map l JOIN episode_map m ON m.anidb_id=l.anidb_id
         WHERE l.imdb_id=?1 AND m.anidb_season>0 AND m.tvdb_season=?2
           AND TRIM(m.map)='' AND m.offset>0 AND m.offset<?3
@@ -4082,7 +4110,7 @@ fn enrich_selected_anime_episode(
     if matches!(winner["coordinate_fallback"].as_str(),
         Some("complete_imdb_absolute_anime"|"repaired_imdb_absolute_anime")) {
         let cour_offset=episode-mapped.anidb_episode;
-        let agrees=cour_offset==0 || (cour_offset>0 && db.query_row(
+        let agrees=cour_offset==0 || (cour_offset>0 && db.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM episode_map m
                 WHERE m.anidb_id=?1 AND m.anidb_season>0 AND m.tvdb_season=?2
                   AND m.offset=?3 AND TRIM(m.map)='')",
@@ -4213,9 +4241,11 @@ fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result
             whole_path_generation=latest_fingerprint;
             result=whole_torrent_cached_diagnose(
                 &state.db,req,whole_path_generation.as_deref());
-        }
-        if match_generations(&state.db)!=(generation.clone(),whole_path_generation.clone()){
-            return Err("matching metadata or learned regex changed during request; retry".into());
+            // Only a recomputation can straddle a new change; otherwise the
+            // check above was already the final one.
+            if match_generations(&state.db)!=(generation.clone(),whole_path_generation.clone()){
+                return Err("matching metadata or learned regex changed during request; retry".into());
+            }
         }
     }
     let elapsed=start.elapsed().as_millis() as u64;
@@ -4328,7 +4358,7 @@ async fn readiness(State(state):State<AppState>) -> (StatusCode,Json<Value>) {
     // Even the lightweight SQLite readiness probe runs off Tokio threads.
     let exists=tokio::task::spawn_blocking(move || {
         open_db(&path).ok().is_some_and(|db|{
-            let metadata=db.query_row(
+            let metadata=db.query_row_cached(
                 "SELECT count(*) FROM metadata_state WHERE source='full_refresh'",
                 [],|row|row.get::<_,i64>(0)).map(|count|count>0).unwrap_or(false);
             metadata&&tantivy_search::index_ready(&db)
@@ -4720,14 +4750,14 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
                 let last_refresh=tokio::task::spawn_blocking(move || {
                     let db=rusqlite::Connection::open_with_flags(
                         &check_target,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-                    let value:String=db.query_row(
+                    let value:String=db.query_row_cached(
                         "SELECT updated_at FROM metadata_state WHERE source='full_refresh'",
                         [],|row|row.get(0)).ok()?;
                     // A previously published database may predate the
                     // embedded mapping exceptions. Rebuild once on startup
                     // when the baked-in exception list has changed, rather
                     // than serving stale episode crosswalks for seven days.
-                    let current=db.query_row(
+                    let current=db.query_row_cached(
                         "SELECT 1 FROM metadata_state WHERE source=?1",
                         [&expected_override],|row|row.get::<_,i64>(0)).is_ok();
                     if !current {

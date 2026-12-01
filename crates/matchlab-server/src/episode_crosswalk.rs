@@ -19,11 +19,11 @@ pub struct Episode {pub imdb_id:String,pub season:i64,pub episode:i64,pub anidb_
 pub(crate) use crate::identifiers::{canonical_asid,valid_asid};
 
 fn links(db:&Connection,imdb:&str)->rusqlite::Result<Vec<Link>>{
-    let mut stmt=db.prepare("SELECT anidb_id,tvdb_id,trakt_season FROM anime_series_map WHERE imdb_id=?1")?;
+    let mut stmt=db.prepare_cached("SELECT anidb_id,tvdb_id,trakt_season FROM anime_series_map WHERE imdb_id=?1")?;
     let mut out=stmt.query_map([imdb],|r|Ok(Link{anidb:r.get(0)?,tvdb:r.get(1)?,trakt:r.get(2)?,direct:true}))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if out.is_empty(){
-        let mut stmt=db.prepare("SELECT DISTINCT value FROM anime_ids WHERE group_id=?1 AND type='anidb'")?;
+        let mut stmt=db.prepare_cached("SELECT DISTINCT value FROM anime_ids WHERE group_id=?1 AND type='anidb'")?;
         let ids=stmt.query_map([imdb],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if ids.len()!=1{return Ok(vec![]);}
         out.push(Link{anidb:ids[0].clone(),tvdb:String::new(),trakt:0,direct:true});
@@ -41,7 +41,7 @@ fn links(db:&Connection,imdb:&str)->rusqlite::Result<Vec<Link>>{
         // works that end before its first season are other IMDb titles.
         // Optional evidence: a minimal table without seasons keeps all.
         let ends_before=ends_before_direct_seasons(db,&out,&tvdb).unwrap_or_default();
-        let mut stmt=db.prepare("SELECT DISTINCT anidb_id FROM episode_map WHERE tvdb_id=?1")?;
+        let mut stmt=db.prepare_cached("SELECT DISTINCT anidb_id FROM episode_map WHERE tvdb_id=?1")?;
         for id in stmt.query_map([&tvdb],|r|r.get::<_,String>(0))? {
             let id=id?;
             if ends_before.contains(&id) {continue;}
@@ -64,14 +64,14 @@ fn links(db:&Connection,imdb:&str)->rusqlite::Result<Vec<Link>>{
 fn ends_before_direct_seasons(db:&Connection,links:&[Link],tvdb:&str)
     ->rusqlite::Result<BTreeSet<String>>{
     let mut first:Option<i64>=None;
-    let mut stmt=db.prepare("SELECT MIN(tvdb_season) FROM episode_map
+    let mut stmt=db.prepare_cached("SELECT MIN(tvdb_season) FROM episode_map
         WHERE anidb_id=?1 AND tvdb_id=?2 AND anidb_season>0 AND tvdb_season>0")?;
     for link in links.iter().filter(|l|l.direct&&l.tvdb==tvdb){
         let season:Option<i64>=stmt.query_row(rusqlite::params![&link.anidb,tvdb],|r|r.get(0))?;
         first=match (first,season){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
     }
     let Some(first)=first.filter(|season|*season>1) else{return Ok(BTreeSet::new())};
-    let mut stmt=db.prepare("SELECT anidb_id FROM episode_map WHERE tvdb_id=?1 AND anidb_season>0
+    let mut stmt=db.prepare_cached("SELECT anidb_id FROM episode_map WHERE tvdb_id=?1 AND anidb_season>0
         GROUP BY anidb_id HAVING MAX(tvdb_season)>0 AND MAX(tvdb_season)<?2")?;
     let rows=stmt.query_map(rusqlite::params![tvdb,first],|r|r.get::<_,String>(0))?;
     rows.collect()
@@ -79,7 +79,7 @@ fn ends_before_direct_seasons(db:&Connection,links:&[Link],tvdb:&str)
 fn mappings(db:&Connection,links:&[Link],include_absolute:bool)->rusqlite::Result<Vec<Mapping>>{
     let mut out=vec![];
     let ids:BTreeSet<_>=links.iter().map(|l|l.anidb.as_str()).collect();
-    let mut stmt=db.prepare("SELECT anidb_id,tvdb_id,anidb_season,tvdb_season,start,end,offset,map
+    let mut stmt=db.prepare_cached("SELECT anidb_id,tvdb_id,anidb_season,tvdb_season,start,end,offset,map
         FROM episode_map WHERE anidb_id=?1 AND anidb_season>0")?;
     for id in ids {
         for row in stmt.query_map([id],|r|{
@@ -412,7 +412,7 @@ pub fn resolve_anidb(
     db:&Connection,anidb_id:&str,episode:i64,
 )->rusqlite::Result<Vec<Episode>>{
     if canonical_asid(anidb_id,episode).is_none(){return Ok(Vec::new());}
-    let mut stmt=db.prepare(
+    let mut stmt=db.prepare_cached(
         "SELECT DISTINCT imdb_id FROM anime_series_map
            WHERE anidb_id=?1
          UNION

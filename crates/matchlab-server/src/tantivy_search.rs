@@ -1,5 +1,6 @@
 //! MatchLab's persistent Tantivy search engine for IMDb and AniDB titles.
 //! Exact/prefix/suffix lookups share immutable metadata index generations.
+use crate::CachedQuery;
 use std::{collections::{HashMap,BTreeSet},fs::File,path::{Path,PathBuf},sync::{RwLock,OnceLock,atomic::{AtomicU64,Ordering}},time::{Duration,SystemTime,UNIX_EPOCH}};
 use crate::query_cache::QueryCache;
 use rusqlite::{Connection,OptionalExtension};
@@ -167,7 +168,7 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
             let mut writer=staging_index.writer(64_000_000).map_err(|e|e.to_string())?;
             // Merge once, explicitly, after the bulk load (see below).
             writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
-            let mut stmt=db.prepare("SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
+            let mut stmt=db.prepare_cached("SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
                 FROM titles WHERE year>0")
                 .map_err(|e|e.to_string())?;
             let rows=stmt.query_map([],|r|Ok((
@@ -189,17 +190,17 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
             // Index *all* AniDB title aliases, including titles without an
             // IMDb link. Linked aliases retain their individual IMDb IDs, so
             // one exact title can correctly expose several separate works.
-            let has_titles:i64=db.query_row(
+            let has_titles:i64=db.query_row_cached(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='anidb_titles'",
                 [],|r|r.get(0)).map_err(|e|e.to_string())?;
-            let has_links:i64=db.query_row(
+            let has_links:i64=db.query_row_cached(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='anime_series_map'",
                 [],|r|r.get(0)).map_err(|e|e.to_string())?;
             if has_titles>0 {
                 // Historical unit-test fixtures only have anidb_id/clean_title.
                 // Production imports also contain original title, type and
                 // language. Keep both fixtures and existing data usable.
-                let mut info=db.prepare("PRAGMA table_info(anidb_titles)")
+                let mut info=db.prepare_cached("PRAGMA table_info(anidb_titles)")
                     .map_err(|e|e.to_string())?;
                 let columns:BTreeSet<String>=info.query_map([],|r|r.get::<_,String>(1))
                     .map_err(|e|e.to_string())?
@@ -246,11 +247,11 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
             // lookup or canonical IMDb ranking. The external_key term is
             // indexed for reverse Kitsu/AniList/MAL/TVDB lookup.
             let mut ids=BTreeSet::<(String,String,String)>::new();
-            let has_ids:i64=db.query_row(
+            let has_ids:i64=db.query_row_cached(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='anime_ids'",
                 [],|r|r.get(0)).map_err(|e|e.to_string())?;
             if has_ids>0{
-                let mut stmt=db.prepare("SELECT group_id,type,value FROM anime_ids")
+                let mut stmt=db.prepare_cached("SELECT group_id,type,value FROM anime_ids")
                     .map_err(|e|e.to_string())?;
                 let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,
                     r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
@@ -264,7 +265,7 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
                 }
             }
             if has_links>0{
-                let mut info=db.prepare("PRAGMA table_info(anime_series_map)")
+                let mut info=db.prepare_cached("PRAGMA table_info(anime_series_map)")
                     .map_err(|e|e.to_string())?;
                 let columns:BTreeSet<String>=info.query_map([],|r|r.get::<_,String>(1))
                     .map_err(|e|e.to_string())?
@@ -343,7 +344,7 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
 /// Legacy databases continue to work using a filesystem fingerprint until
 /// their next full refresh.
 fn generation(db:&Connection)->Result<String,String>{
-    let stamped=db.query_row(
+    let stamped=db.query_row_cached(
         "SELECT updated_at FROM metadata_state WHERE source='tantivy_generation'",
         [],|row|row.get::<_,String>(0)).optional();
     match stamped {
