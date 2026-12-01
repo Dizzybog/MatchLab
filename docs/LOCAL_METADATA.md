@@ -42,6 +42,20 @@ then restore the normal 168-hour interval. Do not delete the metadata volume:
 the importer atomically replaces completed snapshots while preserving the
 last usable generation if downloading or indexing fails.
 
+## Which IMDb titles are imported
+
+- `movie`, `tvMovie`, `tvSpecial`, `tvSeries` and `tvMiniSeries` are always
+  imported.
+- `short`, `tvShort`, `video` and `tvEpisode` are imported only when IMDb
+  lists at least one rating vote for them (`title.ratings`). They are matched
+  as films, but rank after every film or series of the same name.
+- `videoGame` and `tvPilot` are never imported.
+- Every primary title, a differing original title, and every `title.akas`
+  alias of an imported work is stored; a title that normalizes to nothing is
+  skipped.
+- Only rows with a start year are searchable, unless the work has at least
+  one rating vote.
+
 ## SQLite index lifecycle
 
 Tantivy handles all title and anime-alias discovery. SQLite maintains relational

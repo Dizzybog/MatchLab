@@ -168,9 +168,18 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
             let mut writer=staging_index.writer(64_000_000).map_err(|e|e.to_string())?;
             // Merge once, explicitly, after the bulk load (see below).
             writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
-            let mut stmt=db.prepare_cached("SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
-                FROM titles WHERE year>0")
-                .map_err(|e|e.to_string())?;
+            // A work without a start year is searchable once IMDb users voted on it.
+            let has_ratings:i64=db.query_row_cached(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='imdb_ratings'",
+                [],|r|r.get(0)).map_err(|e|e.to_string())?;
+            let mut stmt=db.prepare(if has_ratings>0 {
+                "SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
+                FROM titles WHERE year>0
+                   OR imdb_id IN (SELECT imdb_id FROM imdb_ratings WHERE num_votes>0)"
+            }else{
+                "SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
+                FROM titles WHERE year>0"
+            }).map_err(|e|e.to_string())?;
             let rows=stmt.query_map([],|r|Ok((
                 r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
                 r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,
