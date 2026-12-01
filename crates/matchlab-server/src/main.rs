@@ -46,7 +46,22 @@ fn strict_match_mode()->bool{
     // Runtime sets this before accepting requests. Production fails closed
     // with exact-only matching if accessed before initialization. Standalone
     // unit fixtures retain legacy discovery until they explicitly test strict.
+    if let Some(forced)=STRICT_OVERRIDE.with(std::cell::Cell::get){return forced;}
     STRICT_MATCH_MODE.get().copied().unwrap_or(!cfg!(test))
+}
+thread_local!{
+    // Set only for the duration of with_strict_match_mode on this thread.
+    static STRICT_OVERRIDE:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+}
+/// Runs `f` with strict matching on this thread, restoring the previous
+/// mode afterwards (also on panic). Matching is synchronous per request.
+fn with_strict_match_mode<T>(f:impl FnOnce()->T)->T{
+    struct Restore(Option<bool>);
+    impl Drop for Restore{
+        fn drop(&mut self){STRICT_OVERRIDE.with(|mode|mode.set(self.0));}
+    }
+    let _restore=Restore(STRICT_OVERRIDE.with(|mode|mode.replace(Some(true))));
+    f()
 }
 fn parse_strict_match_mode(raw:Option<&str>)->Result<bool,String>{
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(){
@@ -2439,7 +2454,40 @@ enum MatchPolicy { PublicApi, DashboardDiagnostic }
 fn diagnose(db_path: &PathBuf, req: &MatchRequest) -> Result<Diagnostic,String> {
     diagnose_with_policy(db_path,req,MatchPolicy::PublicApi)
 }
+/// Anime follows the strict rules in both modes: when broad matching selects
+/// an anime identity, the request is matched again strictly and that result
+/// (possibly no match) is used. A partial title such as "One Piece Movie 15"
+/// must not land on the anime series just because broad matching allows it.
 fn diagnose_with_policy(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+)->Result<Diagnostic,String>{
+    let broad=diagnose_with_policy_mode(db_path,req,policy)?;
+    if strict_match_mode() || !selected_is_anime(db_path,broad.selected.as_ref())?{
+        return Ok(broad);
+    }
+    let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy))?;
+    strict.reason=format!("{} (anime: strict rules)",strict.reason);
+    Ok(strict)
+}
+
+/// An identity is anime when it carries AniDB evidence, or when its IMDb
+/// title is linked to AniDB (Anime-Lists or the anime ID map).
+fn selected_is_anime(db_path:&PathBuf,selected:Option<&Value>)->Result<bool,String>{
+    let Some(winner)=selected else{return Ok(false)};
+    if !winner["anime"].is_null() || winner.get("anidb_range").is_some_and(|r|!r.is_null())
+        || winner.pointer("/anime_ids/anidb").is_some_and(|id|!id.is_null()){
+        return Ok(true);
+    }
+    let Some(imdb)=winner["imdb_id"].as_str()else{return Ok(false)};
+    if !metadata_import::valid_imdb_id(imdb){return Ok(false);}
+    let db=open_db(db_path).map_err(|e|e.to_string())?;
+    let linked:i64=db.query_row("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
+        OR EXISTS(SELECT 1 FROM anime_ids WHERE group_id=?1 AND type='anidb')",[imdb],
+        |row|row.get(0)).map_err(|e|e.to_string())?;
+    Ok(linked!=0)
+}
+
+fn diagnose_with_policy_mode(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
     if req.title.trim().is_empty() || req.title.len() > 4096 { return Err("title must be 1–4096 bytes".into()); }
@@ -4068,7 +4116,7 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // A semantic matcher change must invalidate old persistent ML match results,
 // even when metadata.sqlite3, learned regex rules and the strict-mode flag
 // are unchanged. Bump this revision when altering title/year eligibility.
-const MATCHER_SEMANTIC_REVISION:&str="anidb-parts-and-numbered-titles-v7";
+const MATCHER_SEMANTIC_REVISION:&str="anime-strict-and-series-preference-v8";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
     format!("{metadata}:matcher={MATCHER_SEMANTIC_REVISION}:strict={strict}")
 }
@@ -5605,7 +5653,7 @@ mod tests {
         // aliases for an unrelated film and a separate AniDB part must not
         // suppress the one fully verified season mapping.
         for release in ["Bleach S01","bleach.s1"] {
-            let d=diagnose(&path,&MatchRequest{
+            let d=diagnose_broad(&path,&MatchRequest{
                 title:release.into(),year:None,series:None}).unwrap();
             let selected=d.selected.expect("Bleach S01 IMDb match");
             assert_eq!(selected["imdb_id"],"tt0000101",
@@ -5624,7 +5672,7 @@ mod tests {
         // All three release shapes must survive the strict public filter
         // even without optional anime_ids, year or release-quality hints.
         for title in ["Bleach_300","Bleach.300","Bleach - 300"] {
-            let d=diagnose(&path,&MatchRequest{
+            let d=diagnose_broad(&path,&MatchRequest{
                 title:title.into(),year:None,series:None}).unwrap();
             let selected=d.selected.expect("verified Bleach absolute episode");
             assert_eq!(selected["imdb_id"],"tt0000101","{title}: {selected}");
@@ -5638,7 +5686,7 @@ mod tests {
         // defaults must not suppress a uniquely bounded episode mapping.
         // Fixture coordinates are synthetic: absolute 320 -> S15E01.
         for title in ["Bleach 320","Bleach_320","Bleach.320"] {
-            let d=diagnose(&path,&MatchRequest{
+            let d=diagnose_broad(&path,&MatchRequest{
                 title:title.into(),year:None,series:None}).unwrap();
             let selected=d.selected.expect("bounded Bleach 320 match");
             assert_eq!(selected["match_source"],"imdb","{title}: {selected}");
@@ -5648,7 +5696,7 @@ mod tests {
                 "asid_start":"100:320","asid_end":"100:320"
             }),"{title}");
         }
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"Bleach_338".into(),year:None,series:None}).unwrap();
         let selected=d.selected.expect("Bleach absolute episode 338 match");
         assert_eq!(selected["season"],15,"{selected}");
@@ -5657,7 +5705,7 @@ mod tests {
             "sid_start":"tt0000101:15:19","sid_end":"tt0000101:15:19",
             "asid_start":"100:338","asid_end":"100:338"
         }));
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"Bleach_S02".into(),year:None,series:None}).unwrap();
         let selected=d.selected.expect("Bleach season pack IMDb");
         assert_eq!(selected["episode_range"]["complete"],true,"{selected}");
@@ -5674,7 +5722,7 @@ mod tests {
             let parsed=matchlab_parser::parse_title(release,false).unwrap();
             assert_eq!(parsed["seasons"],json!([17]),"{release}: {parsed:?}");
             assert_eq!(parsed["episodes"],json!([1]),"{release}: {parsed:?}");
-            let d=diagnose(&path,&MatchRequest{
+            let d=diagnose_broad(&path,&MatchRequest{
                 title:release.into(),year:None,series:None}).unwrap();
             let selected=d.selected.expect("selected Bleach IMDb series");
             assert_eq!(selected["imdb_id"],"tt0000101","{release}: {selected}");
@@ -5684,7 +5732,7 @@ mod tests {
             assert_eq!(response["sid_start"],"tt0000101:17:1","{release}: {response}");
             assert_eq!(response["sid_end"],"tt0000101:17:1","{release}: {response}");
         }
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"Bleach_320-360".into(),year:None,series:None}).unwrap();
         assert_eq!(d.parsed["anime_title_verified"],true);
         assert_eq!(d.parsed["episode_range_numbering"],"absolute");
@@ -5697,7 +5745,7 @@ mod tests {
             "asid_start":"100:320","asid_end":"100:360"
         }));
         // No English IMDb alias appears anywhere in the romanized release.
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"[orion origin] Shinigami Bocchan to Kuro Maid S2 [13-24]  [WebRip] [1080p] [H265 AAC] [CHS＆JPN]".into(),
             year:None,series:None}).unwrap();
         let selected=d.selected.expect("romanized AniDB alias matched to English IMDb title");
@@ -5706,7 +5754,7 @@ mod tests {
             "sid_start":"tt0000202:2:1","sid_end":"tt0000202:2:12",
             "asid_start":"200:13","asid_end":"200:24"
         }));
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"[HKG&SumiSora&CASO][Chaos_Head][BDRip]".into(),
             year:None,series:None}).unwrap();
         let selected=d.selected.expect("exact anime pack identity");
@@ -5714,7 +5762,7 @@ mod tests {
             "sid_start":"tt0000303:1:1","sid_end":"tt0000303:1:12",
             "asid_start":"300:1","asid_end":"300:12"
         }));
-        let d=diagnose(&path,&MatchRequest{
+        let d=diagnose_broad(&path,&MatchRequest{
             title:"[Erai-raws] Jihanki 3 - 08 [1080p CR WEBRip HEVC AAC][MultiSub][C869EEDC].mkv".into(),
             year:None,series:None}).unwrap();
         assert_eq!(d.parsed["anime_title_verified"],true,"{:?}",d.parsed);
@@ -9601,7 +9649,7 @@ mod tests {
                     format!("tt{:07}",i+100),Some(1),Some(2)),
                 (format!("Animationseries{i}.S01E02.1080p.WEB-DL"),
                     format!("tt{:07}",i+200),Some(1),Some(2))] {
-                let result=diagnose(&path,&MatchRequest{title:raw.clone(),year:None,
+                let result=diagnose_broad(&path,&MatchRequest{title:raw.clone(),year:None,
                     series:None}).unwrap_or_else(|e|panic!("{raw}: {e}"));
                 let selected=result.selected.unwrap_or_else(||panic!(
                     "no match: {raw}; parsed={:?}; imdb_candidates={:?}; reason={}",
@@ -9618,7 +9666,7 @@ mod tests {
         assert_eq!(checked,300);
         // Episode 99 is outside the only verified AniDB interval (1..24).
         // Preserve the series identity, never publish S01E99 as verified.
-        let unknown=diagnose(&path,&MatchRequest{
+        let unknown=diagnose_broad(&path,&MatchRequest{
             title:"Animationseries1.S01E99.1080p.WEB-DL".into(),
             year:None,series:None}).unwrap().selected.unwrap();
         assert_eq!(unknown["imdb_id"],"tt0000201");
@@ -10046,6 +10094,63 @@ mod tests {
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
 
+    /// The broad matching engine alone, without the anime strict rule. For
+    /// fixtures that exercise broad discovery itself.
+    fn diagnose_broad(path:&PathBuf,req:&MatchRequest)->Result<Diagnostic,String>{
+        diagnose_with_policy_mode(path,req,MatchPolicy::PublicApi)
+    }
+
+    #[test]
+    fn anime_follows_strict_rules_in_broad_mode(){
+        // Broad matching accepts the anime series as a partial title for a
+        // film release ("Wave Pirates Movie 15"); anime must follow the strict
+        // rules, which reject it. A regular release keeps broad matching.
+        let stamp=std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!(
+            "matchlab-anime-strict-{}-{stamp}.sqlite3",std::process::id()));
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE titles(
+                imdb_id TEXT,title TEXT,clean_title TEXT,year INTEGER,
+                category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,
+                anidb_season INTEGER,tvdb_season INTEGER,
+                start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,
+                title_type TEXT,language TEXT);
+            INSERT INTO titles VALUES
+                ('tt0003333','Wave Pirates','wavepirates',1999,'series','',1,0,'tvSeries'),
+                ('tt0004444','Harbor Lights','harborlights',2010,'series','',1,0,'tvSeries');
+            INSERT INTO seasons VALUES ('tt0003333',1),('tt0004444',1);
+            INSERT INTO season_episodes VALUES ('tt0003333',1,500,500),('tt0004444',1,10,10);
+            INSERT INTO imdb_ratings VALUES ('tt0003333',300000),('tt0004444',50000);
+            INSERT INTO anime_series_map VALUES('tt0003333','4321','88888',0);
+            INSERT INTO anime_ids VALUES('tt0003333','anidb','4321');").unwrap();
+        tantivy_search::warmup(&db).unwrap();
+        drop(db);
+        let select=|title:&str|diagnose(&path,&MatchRequest{
+            title:title.into(),year:None,series:None}).unwrap().selected;
+        assert!(!strict_match_mode(),"unit tests run broad matching");
+        let broad=with_strict_match_mode(||strict_match_mode());
+        assert!(broad,"the override applies inside the closure");
+        assert!(!strict_match_mode(),"and is restored afterwards");
+        assert!(select("Wave Pirates Movie 15 1080p BluRay").is_none(),
+            "a film title must not fall back to the anime series");
+        let episode=select("Wave Pirates S01E05 1080p WEB").expect("anime episode");
+        assert_eq!(episode["imdb_id"],"tt0003333");
+        let regular=select("Harbor Lights S01E05 1080p WEB").expect("regular series");
+        assert_eq!(regular["imdb_id"],"tt0004444");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
+    }
+
     #[test]
     fn chinese_episode_41_uses_only_verified_absolute_anime_crosswalk(){
         // The 2024 live-action drama shares an English alias with the 2022
@@ -10090,7 +10195,7 @@ mod tests {
         tantivy_search::warmup(&db).unwrap();
         drop(db);
         let path_title="【高清剧集网发布 www.BPHDTV.com】少年白马醉春风2[第41集][国语配音+中文字幕].The.Young.Brewmasters.Adventure.S02.2024.1080p.WEB-DL.H264.AAC-ZeroTV/少年白马醉春风.The.Young.Brewmasters.Adventure.S02E41.2024.1080p.WEB-DL.H264.AAC-ZeroTV.mp4";
-        let result=diagnose(&path,&MatchRequest{
+        let result=diagnose_broad(&path,&MatchRequest{
             title:path_title.into(),year:None,series:None}).unwrap();
         assert_eq!(result.parsed["title"],"The Young Brewmasters Adventure");
         assert_eq!(result.parsed["seasons"],json!([2]));
@@ -10108,7 +10213,7 @@ mod tests {
         }));
         // Without a Chinese absolute marker, nothing authorizes converting
         // S02E41 into S02E21, even with the same title and year.
-        let plain=diagnose(&path,&MatchRequest{
+        let plain=diagnose_broad(&path,&MatchRequest{
             title:"The.Young.Brewmasters.Adventure.S02E41.2024.WEB-DL".into(),
             year:None,series:None}).unwrap();
         assert!(plain.parsed.get("absolute_episode_candidate").is_none());
