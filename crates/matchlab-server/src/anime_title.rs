@@ -1,4 +1,5 @@
 //! MatchLab's anime part-title matcher and local-season resolver.
+use crate::CachedQuery;
 use rusqlite::{params,Connection,OptionalExtension};
 use crate::{episode_crosswalk,imdb_matcher};
 use std::collections::BTreeSet;
@@ -22,7 +23,7 @@ fn aliases(db:&Connection,imdb:&str,title:&str)->rusqlite::Result<Vec<(String,St
 fn begins_tvdb_season(
     db:&Connection,id:&str,season:i64,
 )->rusqlite::Result<bool>{
-    Ok(db.query_row("SELECT 1 FROM episode_map
+    Ok(db.query_row_cached("SELECT 1 FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season=?2
             AND offset=0 AND start<=1 LIMIT 1",
         params![id,season],|r|r.get::<_,i64>(0)).optional()?.is_some())
@@ -31,7 +32,7 @@ fn begins_tvdb_season(
 fn shares_tvdb_season(
     db:&Connection,base:&str,candidate:&str,season:i64,
 )->rusqlite::Result<bool>{
-    Ok(db.query_row("SELECT 1 FROM episode_map b
+    Ok(db.query_row_cached("SELECT 1 FROM episode_map b
         JOIN episode_map m ON m.tvdb_id=b.tvdb_id
         WHERE b.anidb_id=?1 AND m.anidb_id=?2
           AND b.tvdb_season=?3 AND m.tvdb_season=?3
@@ -46,7 +47,7 @@ fn shares_tvdb_season(
 fn within_known_season_bounds(
     db:&Connection,imdb:&str,season:i64,episode:i64,
 )->rusqlite::Result<bool>{
-    let max:Option<i64>=db.query_row(
+    let max:Option<i64>=db.query_row_cached(
         "SELECT MAX(max_episode) FROM season_episodes
         WHERE imdb_id=?1 AND season=?2",
         params![imdb,season],|r|r.get(0)).optional()?.flatten();
@@ -118,7 +119,7 @@ fn resolve_range_inner(
             let upper=if let Some(upper)=bounds.get(&candidate.season){
                 *upper
             }else{
-                let upper:Option<i64>=db.query_row(
+                let upper:Option<i64>=db.query_row_cached(
                     "SELECT MAX(max_episode) FROM season_episodes
                      WHERE imdb_id=?1 AND season=?2",
                     params![imdb,candidate.season],|row|row.get(0))
@@ -152,12 +153,12 @@ fn resolve_range_inner(
             || results.iter().all(Option::is_some){return Ok(results);}
     }
 
-    let family:Option<String>=db.query_row(
+    let family:Option<String>=db.query_row_cached(
         "SELECT tvdb_id FROM episode_map WHERE anidb_id=?1 AND anidb_season>0
          AND tvdb_season>0 ORDER BY tvdb_season,offset,start LIMIT 1",
         [selected],|r|r.get(0)).optional()?;
     let Some(family)=family else{return Ok(results)};
-    let base:Option<String>=db.query_row(
+    let base:Option<String>=db.query_row_cached(
         "SELECT anidb_id FROM episode_map WHERE tvdb_id=?1 AND anidb_season>0
          AND tvdb_season>0 ORDER BY tvdb_season,offset,start,
          CASE WHEN anidb_id GLOB '[0-9]*' THEN CAST(anidb_id AS INTEGER)
@@ -170,7 +171,7 @@ fn resolve_range_inner(
         }
         return Ok(results);
     }
-    let mut stmt=db.prepare(
+    let mut stmt=db.prepare_cached(
         "SELECT m.anidb_id,MIN(m.tvdb_season),MIN(m.offset),MIN(m.start)
          FROM episode_map m JOIN anime_series_map l ON l.anidb_id=m.anidb_id
          WHERE l.imdb_id=?1 AND m.tvdb_id=?2 AND m.anidb_season>0 AND m.tvdb_season>0
@@ -183,7 +184,7 @@ fn resolve_range_inner(
     let Some(target)=parts.get(position.saturating_add(season as usize-1))else{
         return Ok(results);
     };
-    let mut stmt=db.prepare("SELECT tvdb_season,offset,start,end FROM episode_map
+    let mut stmt=db.prepare_cached("SELECT tvdb_season,offset,start,end FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season>0
         ORDER BY tvdb_season,offset,start")?;
     let rows=stmt.query_map([&target.id],|r|Ok((r.get::<_,i64>(0)?,
@@ -239,11 +240,11 @@ pub fn has_specific_alias(db:&Connection,imdb:&str,title:&str)->rusqlite::Result
     let best=&aliases[0];
     if aliases.iter().any(|(id,alias)|id!=&best.0&&(alias==&key)==(best.1==key)
         &&alias.len()==best.1.len()){return Ok(true);}
-    let tvdb:Option<String>=db.query_row("SELECT tvdb_id FROM episode_map
+    let tvdb:Option<String>=db.query_row_cached("SELECT tvdb_id FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season>0
         ORDER BY tvdb_season,offset,start LIMIT 1",[&best.0],|r|r.get(0)).optional()?;
     let Some(tvdb)=tvdb else{return Ok(true)};
-    let base:Option<String>=db.query_row("SELECT anidb_id FROM episode_map
+    let base:Option<String>=db.query_row_cached("SELECT anidb_id FROM episode_map
         WHERE tvdb_id=?1 AND anidb_season>0 AND tvdb_season>0
         ORDER BY tvdb_season,offset,start LIMIT 1",[tvdb],|r|r.get(0)).optional()?;
     Ok(base.as_deref()!=Some(&best.0))
@@ -327,10 +328,10 @@ pub fn numbered_alias_names_season(
 pub(crate) fn imdb_split_offset(
     db:&Connection,imdb:&str,anidb:&str,mapped:i64,
 )->rusqlite::Result<Option<i64>>{
-    let offset:Option<i64>=db.query_row("SELECT MIN(offset) FROM episode_map
+    let offset:Option<i64>=db.query_row_cached("SELECT MIN(offset) FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season=?2 AND map=''",
         params![anidb,mapped],|row|row.get(0)).optional()?.flatten();
-    let previous_end:Option<i64>=db.query_row(
+    let previous_end:Option<i64>=db.query_row_cached(
         "SELECT MAX(max_episode) FROM season_episodes WHERE imdb_id=?1 AND season=?2",
         params![imdb,mapped],|row|row.get(0)).optional()?.flatten();
     Ok(offset.filter(|offset|*offset>0 && previous_end==Some(*offset)))
@@ -355,7 +356,7 @@ pub fn resolve_numbered_part(
     let first=ids.iter().next().expect("unique AniDB alias");
     let Some(season)=unique_mapped_season(db,first)? else{return Ok(None)};
     if !begins_tvdb_season(db,first,season)?{return Ok(None);}
-    let mut stmt=db.prepare("SELECT DISTINCT m.anidb_id,m.offset FROM episode_map base
+    let mut stmt=db.prepare_cached("SELECT DISTINCT m.anidb_id,m.offset FROM episode_map base
         JOIN episode_map m ON m.tvdb_id=base.tvdb_id AND m.tvdb_season=base.tvdb_season
         JOIN anime_series_map linked ON linked.anidb_id=m.anidb_id
         WHERE base.anidb_id=?1 AND base.tvdb_season=?2 AND base.tvdb_id<>''
@@ -368,13 +369,13 @@ pub fn resolve_numbered_part(
     if parts.first().is_none_or(|(id,offset)|id!=first||*offset!=0)
         || parts.windows(2).any(|pair|pair[0].1>=pair[1].1){return Ok(None);}
     let Some((anidb,offset))=parts.get((part-1) as usize) else{return Ok(None)};
-    let season_end:Option<i64>=db.query_row(
+    let season_end:Option<i64>=db.query_row_cached(
         "SELECT MAX(max_episode) FROM season_episodes WHERE imdb_id=?1 AND season=?2",
         params![imdb,season],|row|row.get(0)).optional()?.flatten();
     // IMDb may end this season exactly where the part begins and list the
     // part as its own next season; its local numbering then restarts at 1.
     if *offset>0 && imdb_split_offset(db,imdb,anidb,season)?==Some(*offset) {
-        let next_end:Option<i64>=db.query_row(
+        let next_end:Option<i64>=db.query_row_cached(
             "SELECT MAX(max_episode) FROM season_episodes WHERE imdb_id=?1 AND season=?2",
             params![imdb,season+1],|row|row.get(0)).optional()?.flatten();
         let Some(next_end)=next_end else{return Ok(None)};
@@ -435,7 +436,7 @@ pub fn named_part_base(
     let selected=ids.iter().next().expect("unique AniDB alias");
     let Some(base)=unique_mapped_season(db,selected)? else{return Ok(None)};
     if base<=1{return Ok(None);}
-    let related:i64=db.query_row(
+    let related:i64=db.query_row_cached(
         "SELECT EXISTS(SELECT 1 FROM episode_map mine
             JOIN episode_map sibling
                 ON sibling.tvdb_id=mine.tvdb_id
@@ -501,7 +502,7 @@ fn resolve_part_within_season(
     let named=named.into_iter().next().expect("unique AniDB alias");
     // Each linked part's rows in the season; a part with more than one row
     // has no single offset and is skipped as a target.
-    let mut stmt=db.prepare("SELECT m.anidb_id,m.start,m.end,m.offset
+    let mut stmt=db.prepare_cached("SELECT m.anidb_id,m.start,m.end,m.offset
         FROM episode_map m
         JOIN (SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1) l
             ON l.anidb_id=m.anidb_id
@@ -534,14 +535,14 @@ fn unique_mapped_season(db:&Connection,id:&str)->rusqlite::Result<Option<i64>>{
     // A work in one season, or one that runs through consecutive seasons in
     // episode order (Pokémon Advanced Generation: S6-S9): the season where
     // it begins. Seasons out of episode order are ambiguous.
-    let seasons=match db.prepare("SELECT tvdb_season,MIN(start) FROM episode_map
+    let seasons=match db.prepare_cached("SELECT tvdb_season,MIN(start) FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season>0
         GROUP BY tvdb_season ORDER BY MIN(start),tvdb_season") {
         Ok(mut stmt)=>stmt.query_map([id],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?,
         // A minimal table without episode ranges: one season only.
         Err(rusqlite::Error::SqlInputError{..}|rusqlite::Error::SqliteFailure(..))=>{
-            let mut stmt=db.prepare("SELECT DISTINCT tvdb_season FROM episode_map
+            let mut stmt=db.prepare_cached("SELECT DISTINCT tvdb_season FROM episode_map
                 WHERE anidb_id=?1 AND anidb_season>0 AND tvdb_season>0 LIMIT 2")?;
             let seasons=stmt.query_map([id],|row|row.get::<_,i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -42,7 +42,11 @@ fn finish_relational_indexes(db:&Connection)->rusqlite::Result<()>{
         CREATE INDEX IF NOT EXISTS episode_by_tvdb
             ON episode_map(tvdb_id,tvdb_season,offset,start);
         CREATE INDEX IF NOT EXISTS episode_by_anidb_order
-            ON episode_map(anidb_id,tvdb_season,offset,start);")
+            ON episode_map(anidb_id,tvdb_season,offset,start);
+        -- Covers the request-time clean_title lookup in separate_imdb_series,
+        -- which otherwise scans every IMDb title and alias.
+        CREATE INDEX IF NOT EXISTS titles_by_clean
+            ON titles(clean_title,type,imdb_id);")
 }
 
 // Standalone 'import-imdb' keeps a fully indexed database. The full refresh
@@ -1553,7 +1557,10 @@ mod tests {
         assert!(indexes.contains(&"episode_by_anidb_order".to_owned()));
         assert!(indexes.contains(&"anime_series_by_anidb".to_owned()));
         assert!(!indexes.contains(&"anime_lookup_idx".to_owned()));
-        assert!(indexes.iter().all(|name|!name.starts_with("titles_")));
+        // Title discovery stays in Tantivy; the one SQLite title index serves
+        // the request-time clean_title lookup in separate_imdb_series.
+        assert_eq!(indexes.iter().filter(|name|name.starts_with("titles_")).collect::<Vec<_>>(),
+            ["titles_by_clean"]);
         let aliases:i64=db.query_row("SELECT COUNT(*) FROM anime_series_map",[],|r|r.get(0)).unwrap();
         assert!(aliases>0);
         let marker:i64=db.query_row("SELECT COUNT(*) FROM metadata_state WHERE source=?1",
@@ -1574,7 +1581,12 @@ mod tests {
             CREATE TABLE episode_map(anidb_id TEXT NOT NULL,tvdb_id TEXT NOT NULL,
                 anidb_season INTEGER NOT NULL,tvdb_season INTEGER NOT NULL,
                 start INTEGER NOT NULL,end INTEGER NOT NULL,offset INTEGER NOT NULL,
-                map TEXT NOT NULL);").unwrap();
+                map TEXT NOT NULL);
+            CREATE TABLE titles(imdb_id TEXT NOT NULL,title TEXT NOT NULL,
+                clean_title TEXT NOT NULL,year INTEGER NOT NULL,category TEXT NOT NULL,
+                region TEXT,original INTEGER NOT NULL DEFAULT 0,
+                ordering INTEGER NOT NULL DEFAULT 0,type TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(imdb_id,clean_title,year,region,ordering));").unwrap();
         // Bulk animeApi ingestion initially maintains only primary keys.
         let index_names=|table:&str|->Vec<String>{
             let mut stmt=db.prepare(&format!("PRAGMA index_list('{table}')")).unwrap();
@@ -1614,6 +1626,10 @@ mod tests {
             .contains("anime_series_by_anidb"));
         assert!(explain("SELECT value FROM anime_ids WHERE group_id='tt1' AND type='anidb'")
             .contains("sqlite_autoindex_anime_ids"));
+        // separate_imdb_series looks titles up by clean_title, not by imdb_id.
+        let plan=explain("SELECT DISTINCT imdb_id FROM titles
+            WHERE clean_title='x' AND type IN ('tvSeries','tvMiniSeries')");
+        assert!(plan.contains("titles_by_clean")&&!plan.contains("SCAN"),"{plan}");
     }
     #[test]
     fn animelists_preserves_explicit_mapping_text_and_overrides_default() {

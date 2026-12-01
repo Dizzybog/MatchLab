@@ -1935,6 +1935,21 @@ fn strip_non_english_parens(input: &str) -> String {
     out
 }
 
+/// Whether `raw` labels exactly `episode` ("E2004", "Ep 264", "E02004").
+/// One static pattern; the number is compared instead of compiled in.
+fn labelled_episode(raw:&str,episode:i64)->Result<bool,ParseError>{
+    static LABELLED:Lazy<Regex>=Lazy::new(||Regex::new(
+        r"(?i)(?:^|[^a-z0-9])(?:e|ep|episode|cap|серия)[ ._#-]*0*([0-9]+)(?=$|[^0-9])")
+        .expect("valid labelled episode"));
+    for found in LABELLED.captures_iter(raw){
+        let found=found.map_err(|e|ParseError::Regex(e.to_string()))?;
+        if found.get(1).and_then(|n|n.as_str().parse::<i64>().ok())==Some(episode){
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Technical numbers of a dated release are not coordinates. Each rule
 /// requires the exact parsed value and its unlabelled source token, so an
 /// explicit `E2004` / `S16E09` / `16x09` is never touched.
@@ -1974,11 +1989,7 @@ fn drop_technical_number_coordinates(
     {
         // A second year or a bare codec number next to the production
         // year. A labelled episode ("E2004", "Ep 264") stays.
-        let labelled=Regex::new(&format!(
-            r"(?i)(?:^|[^a-z0-9])(?:e|ep|episode|cap|серия)[ ._#-]*0*{episode}(?:$|[^0-9])"))
-            .map_err(|e|ParseError::Regex(e.to_string()))?
-            .is_match(raw).map_err(|e|ParseError::Regex(e.to_string()))?;
-        if !labelled {clear_episode=true;}
+        if !labelled_episode(raw,*episode)? {clear_episode=true;}
     }
     if clear_season {result.insert("seasons".into(),json!([]));}
     if clear_episode {
@@ -4927,6 +4938,20 @@ static ADULT_KEYWORDS: Lazy<AhoCorasick> = Lazy::new(|| {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn labelled_episode_matches_former_per_call_pattern(){
+        let titles=["Show.2004.E2004.720p","Show 2004 Ep 264 x265","Show.E02004.2004",
+            "Show.2004.x264","Show.E20040.2004","Show.ep.264.E5","Show.E5.E2004",
+            "Show.cap.2004","Show.Episode#2004-","Show.серия 264","Show.2004",
+            "ShowE2004","Show.E2004x","Show.E2004","Show.e00264.mkv","Show.E99999999999999999999"];
+        for raw in titles { for episode in [264,265,1999,2004,2100] {
+            let former=Regex::new(&format!(
+                r"(?i)(?:^|[^a-z0-9])(?:e|ep|episode|cap|серия)[ ._#-]*0*{episode}(?:$|[^0-9])"))
+                .unwrap().is_match(raw).unwrap();
+            assert_eq!(labelled_episode(raw,episode).unwrap(),former,"{raw} {episode}");
+        }}
+    }
+
     use super::*;
 
     #[test]

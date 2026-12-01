@@ -34,7 +34,7 @@ enum DateLookup {
 }
 
 fn lookup_exact(conn:&Connection,id:&str,date:&str)->Result<DateLookup,String>{
-    let mut stmt=conn.prepare("SELECT DISTINCT season,episode FROM episode_airdates
+    let mut stmt=conn.prepare_cached("SELECT DISTINCT season,episode FROM episode_airdates
         WHERE imdb_id=?1 AND air_date=?2 LIMIT 2").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![id,date],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))
         .map_err(|e|e.to_string())?;
@@ -62,7 +62,7 @@ fn lookup_with_day_tolerance(
     }
     // SQLite date modifiers handle month/year rollovers and leap days while
     // preserving the primary-key prefix lookup for the IMDb series.
-    let mut stmt=conn.prepare("SELECT season,episode,MIN(air_date)
+    let mut stmt=conn.prepare_cached("SELECT season,episode,MIN(air_date)
         FROM episode_airdates
         WHERE imdb_id=?1
           AND air_date IN (date(?2,'-1 day'),date(?2,'+1 day'))
@@ -113,13 +113,28 @@ fn fetch(id:&str)->Result<Vec<(String,i64,i64)>,String>{
     if out.is_empty(){return Err("Cinemeta returned no dated episodes".into());}
     Ok(out)
 }
+thread_local!{
+    // Each blocking worker keeps its airdate connection: opening it and
+    // re-running the schema DDL cost more than a cached date lookup.
+    static CACHE_DB:std::cell::RefCell<Option<(PathBuf,Connection)>>=
+        const{std::cell::RefCell::new(None)};
+}
 pub fn resolve(metadata:&Path,id:&str,date:&str)->Result<Option<(i64,i64,String)>,String>{
-    let mut db=open_cache(metadata)?;
+    let path=cache_path(metadata);
+    let mut db=match CACHE_DB.with(|slot|slot.borrow_mut().take()){
+        Some((cached,db)) if cached==path=>db,
+        _=>open_cache(metadata)?,
+    };
+    let result=resolve_with(&mut db,id,date);
+    CACHE_DB.with(|slot|*slot.borrow_mut()=Some((path,db)));
+    result
+}
+fn resolve_with(db:&mut Connection,id:&str,date:&str)->Result<Option<(i64,i64,String)>,String>{
     let refreshed:Option<i64>=match db.query_row("SELECT refreshed_at FROM episode_airdate_refresh WHERE imdb_id=?1",
         [id],|r|r.get(0)){
         Ok(v)=>Some(v),Err(rusqlite::Error::QueryReturnedNoRows)=>None,Err(e)=>return Err(e.to_string())
     };
-    if refreshed.is_some_and(|at|now()-at<TTL){return lookup_with_day_tolerance(&db,id,date);}
+    if refreshed.is_some_and(|at|now()-at<TTL){return lookup_with_day_tolerance(db,id,date);}
     match fetch(id){
         Ok(rows)=>{
             let tx=db.transaction().map_err(|e|e.to_string())?;
@@ -141,7 +156,7 @@ pub fn resolve(metadata:&Path,id:&str,date:&str)->Result<Option<(i64,i64,String)
             // Stale cache is preferable to failing the ordinary matcher.
         }
     }
-    lookup_with_day_tolerance(&db,id,date)
+    lookup_with_day_tolerance(db,id,date)
 }
 
 #[cfg(test)]

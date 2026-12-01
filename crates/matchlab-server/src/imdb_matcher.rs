@@ -2,6 +2,7 @@
 //! Collect all safe exact/prefix/suffix candidates before ranking them by
 //! release-title evidence. Season/year/region/votes remain deterministic;
 //! only indexed Tantivy alias queries discover candidate titles.
+use crate::CachedQuery;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
@@ -65,10 +66,10 @@ fn allowed(t:&str,series:bool,year:Option<i32>)->bool {
 }
 fn eligible(db:&Connection,r:&Aka,season:i64)->rusqlite::Result<bool>{
     if !is_series(&r.media_type)||season<=0{return Ok(true);}
-    let max:Option<i64>=db.query_row("SELECT max_season FROM seasons WHERE imdb_id=?1",
+    let max:Option<i64>=db.query_row_cached("SELECT max_season FROM seasons WHERE imdb_id=?1",
         [&r.imdb_id],|row|row.get(0)).optional()?;
     if max.unwrap_or(0)>=std::cmp::max(1,season-1){return Ok(true);}
-    Ok(db.query_row("SELECT 1 FROM anime_series_map l JOIN episode_map m ON m.anidb_id=l.anidb_id
+    Ok(db.query_row_cached("SELECT 1 FROM anime_series_map l JOIN episode_map m ON m.anidb_id=l.anidb_id
         WHERE l.imdb_id=?1 AND (m.tvdb_season=?2 OR l.trakt_season=?2) LIMIT 1",
         params![r.imdb_id,season],|row|row.get::<_,i32>(0)).optional()?.is_some())
 }
@@ -1236,7 +1237,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     let primary_votes:i64=if needs_primary_votes {
         let mut best=0;
         for id in &primary_hits {
-            let votes:i64=db.query_row("SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[id],|r|r.get(0))
+            let votes:i64=db.query_row_cached("SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[id],|r|r.get(0))
                 .optional().unwrap_or(None).unwrap_or(0);
             best=best.max(votes);
         }
@@ -1257,17 +1258,17 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     for (_,id,aliases) in ranked_groups{
         let prefetched=metadata.as_mut().and_then(|rows|rows.remove(&id));
         let votes:i64=if let Some((votes,_))=prefetched.as_ref() {*votes}else{
-            db.query_row("SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[&id],|r|r.get(0))
+            db.query_row_cached("SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[&id],|r|r.get(0))
                 .optional().unwrap_or(None).unwrap_or(0)
         };
         let ids=if let Some((_,ids))=prefetched{ids}else{
             let mut ids=BTreeMap::new();
-            let mut stmt=db.prepare("SELECT type,value FROM anime_ids WHERE group_id=?1")?;
+            let mut stmt=db.prepare_cached("SELECT type,value FROM anime_ids WHERE group_id=?1")?;
             for item in stmt.query_map([&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
                 let (k,v)=item?;ids.insert(k,v);
             }
             if !ids.contains_key("anidb"){
-                let mut stmt=db.prepare("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")?;
+                let mut stmt=db.prepare_cached("SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")?;
                 let linked=stmt.query_map([&id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 if linked.len()==1{ids.insert("anidb".into(),linked[0].clone());}
             }
@@ -1375,7 +1376,7 @@ pub fn prefer_verified_episode_identity(
         if competing && verified_named_part_remap(db,id,title,season,episode,episode)?{
             return Ok(3);
         }
-        let max:Option<i64>=db.query_row(
+        let max:Option<i64>=db.query_row_cached(
             "SELECT max_episode FROM season_episodes WHERE imdb_id=?1 AND season=?2",
             params![id,season],|r|r.get(0)).optional()?;
         if max.is_some_and(|max|(episode..=99_999).contains(&max)){return Ok(2);}
@@ -1434,14 +1435,14 @@ pub fn prefer_verified_episode_identity(
     // IMDb name may be shorter or translated (JoJo 2012); the non-strict
     // minimum-length check applies to discovered IMDb lexical aliases.
     let mut anime_ids=BTreeMap::new();
-    let mut stmt=db.prepare("SELECT type,value FROM anime_ids WHERE group_id=?1")?;
+    let mut stmt=db.prepare_cached("SELECT type,value FROM anime_ids WHERE group_id=?1")?;
     for row in stmt.query_map([&id],|r|
         Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
         let (kind,value)=row?;
         anime_ids.insert(kind,value);
     }
     if !anime_ids.contains_key("anidb"){
-        let mut stmt=db.prepare(
+        let mut stmt=db.prepare_cached(
             "SELECT DISTINCT anidb_id FROM anime_series_map WHERE imdb_id=?1")?;
         let linked=stmt.query_map([&id],|r|r.get::<_,String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

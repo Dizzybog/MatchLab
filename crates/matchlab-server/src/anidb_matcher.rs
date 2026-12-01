@@ -49,7 +49,7 @@ fn pairs(text:&str)->Vec<(i64,i64)> {
 /// No IMDb IDs are requested or joined. SQLite is used solely to retrieve
 /// a small set of crosswalk rows by AniDB identity, never to search titles.
 fn mappings(db:&Connection,anidb_id:&str)->Result<Vec<Mapping>,String>{
-    let mut stmt=db.prepare("SELECT tvdb_season,start,end,offset,map FROM episode_map
+    let mut stmt=db.prepare_cached("SELECT tvdb_season,start,end,offset,map FROM episode_map
         WHERE anidb_id=?1 AND anidb_season>0").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([anidb_id],|r|{
         let map=r.get::<_,String>(4)?;
