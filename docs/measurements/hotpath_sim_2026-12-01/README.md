@@ -34,3 +34,19 @@ returned byte-identical `/match` responses (1,812 of 2,099 matched).
 
 Reproduce: `python3 make_titles.py data/metadata.sqlite3 > $SIM/titles.txt`,
 then `SIM=… CONC=1 ./run.sh <matchlab-server binary> <label> <outdir>`.
+
+## Title-less snapshot (follow-up)
+
+A full refresh now drops the SQLite `titles` table after the Tantivy
+generation is built (drop + `VACUUM`: 1.4 s on the full catalogue).
+
+| | SQLite | Tantivy | total |
+|---|---|---|---|
+| before | 1,157 MB (vacuumed) | 507–569 MB | ~1.7 GB |
+| after  | 58 MB | unchanged | ~0.6 GB |
+
+Same replay, same data (a copy of the snapshot with `titles` dropped), 3 runs
+each, interleaved: new binary on the full snapshot 2.21 ms mean, merged #190
+binary 2.29 ms, new binary on the title-less snapshot 2.25 ms — within noise.
+`/match` output identical to every earlier run. (Tantivy size varies between
+the two imports because IMDb's daily dump changed: 8,834,741 vs 8,835,022 docs.)

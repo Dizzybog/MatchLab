@@ -1131,6 +1131,16 @@ pub fn refresh_from_files_with_ratings(
             crate::tantivy_search::prepare(&staged_db,target)
                 .map_err(|e|format!("staged Tantivy index failed: {e}"))?;
         }
+        // The verified Tantivy generation now holds every title row; SQLite
+        // keeps only relational data (about 1 GB less on the full catalogue).
+        {
+            let db=Connection::open(&stage)?;
+            tracing::info!("metadata refresh: dropping SQLite titles now held by Tantivy");
+            let started=Instant::now();
+            db.execute_batch("DROP TABLE titles; VACUUM;")?;
+            tracing::info!(elapsed_seconds=started.elapsed().as_secs_f64(),
+                "metadata refresh: compacted SQLite snapshot");
+        }
         // Persist the completed staging file before atomically publishing it.
         File::open(&stage)?.sync_all()?;
         fs::rename(&stage,target)?;
@@ -1554,6 +1564,11 @@ mod tests {
         assert!(indexes.contains(&"anime_series_by_anidb".to_owned()));
         assert!(!indexes.contains(&"anime_lookup_idx".to_owned()));
         assert!(indexes.iter().all(|name|!name.starts_with("titles_")));
+        let has_titles:i64=db.query_row("SELECT count(*) FROM sqlite_master WHERE name='titles'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(has_titles,0,"the published snapshot leaves titles to Tantivy");
+        let titles=crate::tantivy_search::titles_by_ids(&db,&["tt1234567".to_owned()]).unwrap();
+        assert!(titles.iter().any(|t|t.title=="Example Show"),"Tantivy still serves the titles");
         let aliases:i64=db.query_row("SELECT COUNT(*) FROM anime_series_map",[],|r|r.get(0)).unwrap();
         assert!(aliases>0);
         let marker:i64=db.query_row("SELECT COUNT(*) FROM metadata_state WHERE source=?1",

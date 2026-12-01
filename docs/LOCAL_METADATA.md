@@ -46,6 +46,12 @@ last usable generation if downloading or indexing fails.
 
 Tantivy handles all title and anime-alias discovery. SQLite maintains relational
 primary keys for IMDb IDs, season boundaries, anime identities, and episode mapping.
+Once the verified Tantivy generation is built, the full refresh drops the IMDb
+`titles` table from the snapshot and compacts it: Tantivy already stores every
+title row, so the published SQLite file shrinks from about 1.2 GB to about 60 MB
+on the full catalogue. Because the snapshot can no longer rebuild its index
+locally, a missing Tantivy generation for such a snapshot schedules a full
+metadata refresh at startup instead.
 The full metadata refresh stages the SQLite database without redundant search indexes,
 builds `episode_lookup_idx` immediately before the Anime-Lists and AniBridge imports
 (which need efficient lookup while they update rows), and creates

@@ -14,7 +14,7 @@ A complete import stages an immutable SQLite snapshot. It validates all required
 
 The Tantivy builder commits documents, verifies the committed count, writes a completion marker and syncs index directory entries. Only then does the importer atomically rename the staging SQLite database over the published database.
 
-A request's SQLite snapshot contains the index-generation identifier it must use; in-flight old connections cannot inadvertently mix their data with the new title index. A successful refresh therefore does not rebuild an index on the first request. Normal startup opens the persisted index. A legacy database without a generation marker gets a compatible index built during startup.
+A request's SQLite snapshot contains the index-generation identifier it must use; in-flight old connections cannot inadvertently mix their data with the new title index. A successful refresh therefore does not rebuild an index on the first request. Normal startup opens the persisted index. A legacy database without a generation marker gets a compatible index built during startup. A refreshed snapshot no longer contains the SQLite `titles` table (Tantivy holds those rows), so if its generation is missing the service downloads and imports fresh metadata instead of rebuilding locally.
 
 The index cache permits simultaneous readers of several generations and bounds its entries. Historical completed indexes are retained conservatively: at least two prior generations are kept, with removal permitted only beyond seven days.
 
