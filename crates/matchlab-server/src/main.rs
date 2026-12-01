@@ -46,7 +46,22 @@ fn strict_match_mode()->bool{
     // Runtime sets this before accepting requests. Production fails closed
     // with exact-only matching if accessed before initialization. Standalone
     // unit fixtures retain legacy discovery until they explicitly test strict.
+    if let Some(forced)=STRICT_OVERRIDE.with(std::cell::Cell::get){return forced;}
     STRICT_MATCH_MODE.get().copied().unwrap_or(!cfg!(test))
+}
+thread_local!{
+    // Set only for the duration of with_strict_match_mode on this thread.
+    static STRICT_OVERRIDE:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+}
+/// Runs `f` with strict matching on this thread, restoring the previous
+/// mode afterwards (also on panic). Matching is synchronous per request.
+fn with_strict_match_mode<T>(f:impl FnOnce()->T)->T{
+    struct Restore(Option<bool>);
+    impl Drop for Restore{
+        fn drop(&mut self){STRICT_OVERRIDE.with(|mode|mode.set(self.0));}
+    }
+    let _restore=Restore(STRICT_OVERRIDE.with(|mode|mode.replace(Some(true))));
+    f()
 }
 fn parse_strict_match_mode(raw:Option<&str>)->Result<bool,String>{
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(){
@@ -2439,7 +2454,40 @@ enum MatchPolicy { PublicApi, DashboardDiagnostic }
 fn diagnose(db_path: &PathBuf, req: &MatchRequest) -> Result<Diagnostic,String> {
     diagnose_with_policy(db_path,req,MatchPolicy::PublicApi)
 }
+/// Anime follows the strict rules in both modes: when broad matching selects
+/// an anime identity, the request is matched again strictly and that result
+/// (possibly no match) is used. A partial title such as "One Piece Movie 15"
+/// must not land on the anime series just because broad matching allows it.
 fn diagnose_with_policy(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+)->Result<Diagnostic,String>{
+    let broad=diagnose_with_policy_mode(db_path,req,policy)?;
+    if strict_match_mode() || !selected_is_anime(db_path,broad.selected.as_ref())?{
+        return Ok(broad);
+    }
+    let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy))?;
+    strict.reason=format!("{} (anime: strict rules)",strict.reason);
+    Ok(strict)
+}
+
+/// An identity is anime when it carries AniDB evidence, or when its IMDb
+/// title is linked to AniDB (Anime-Lists or the anime ID map).
+fn selected_is_anime(db_path:&PathBuf,selected:Option<&Value>)->Result<bool,String>{
+    let Some(winner)=selected else{return Ok(false)};
+    if !winner["anime"].is_null() || winner.get("anidb_range").is_some_and(|r|!r.is_null())
+        || winner.pointer("/anime_ids/anidb").is_some_and(|id|!id.is_null()){
+        return Ok(true);
+    }
+    let Some(imdb)=winner["imdb_id"].as_str()else{return Ok(false)};
+    if !metadata_import::valid_imdb_id(imdb){return Ok(false);}
+    let db=open_db(db_path).map_err(|e|e.to_string())?;
+    let linked:i64=db.query_row("SELECT EXISTS(SELECT 1 FROM anime_series_map WHERE imdb_id=?1)
+        OR EXISTS(SELECT 1 FROM anime_ids WHERE group_id=?1 AND type='anidb')",[imdb],
+        |row|row.get(0)).map_err(|e|e.to_string())?;
+    Ok(linked!=0)
+}
+
+fn diagnose_with_policy_mode(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
     if req.title.trim().is_empty() || req.title.len() > 4096 { return Err("title must be 1–4096 bytes".into()); }
