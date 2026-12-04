@@ -12,6 +12,8 @@ The API listens on port **8765**.
 | `GET/POST /parse` | Extract release fields, including normalized ISO `date`, without matching |
 | `GET/POST /alias` | Look up alternate titles and related IDs |
 | `GET/POST /episode/resolve` | Convert verified IMDb and AniDB episode coordinates |
+| `POST /torznab/submit` | Store a partner's original torrent with its match (opt-in) |
+| `GET /torznab/api` | Torznab search over the stored torrents (opt-in) |
 | `POST /debug/match` | Inspect matching with the same strict checks as `/match` |
 | `POST /api/dashboard/diagnose` | Explore title-only matches without production API eligibility checks |
 | `GET /health` | Check whether matching is ready |
@@ -777,6 +779,65 @@ For a season-only release such as `Supernatural.S02`, the selected match receive
 The season table uses IMDb season numbering; anime crosswalk mappings may use different TVDB-style season conventions.
 
 
+
+### Partner torrents and Torznab (opt-in)
+
+A partner can send original torrents to MatchLab. MatchLab matches each title
+with the same rules as `/match` and stores it once per infohash. The stored
+torrents can then be searched through a Torznab API, for example by adding
+MatchLab as a Torznab indexer in StremThru or Prowlarr.
+
+Set the same random password of at least **32 bytes** on MatchLab and on the
+partner. Without it, both routes return 404.
+
+```bash
+export MATCHLAB_TORZNAB_PASSWORD="$(openssl rand -hex 32)"
+```
+
+#### `POST /torznab/submit`
+
+The password goes in the `Authorization` header, never in the URL.
+
+```bash
+curl -X POST http://localhost:8765/torznab/submit \
+  -H "Authorization: Bearer $MATCHLAB_TORZNAB_PASSWORD" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Wicker.2026.2160p.WEB-DL.DDP5.1.SDR.H265-AOC",
+       "infohash":"d319db7ade9d866f261ebd8d688fe10d03f8fe19",
+       "original":true}'
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `title` | yes | The torrent's own name (at most 1024 characters) |
+| `infohash` | yes | v1 infohash, 40 hex characters (any case) |
+| `original` | yes, `true` | The partner confirms `title` is the torrent's name, not a folder or file inside it |
+
+| Response | When |
+| --- | --- |
+| `200` with the `/match` fields and `"stored": true` | New infohash, stored (an unmatched title is stored with null fields) |
+| `200` with `"stored": false, "reason": "exists"` | The infohash is already stored; nothing is matched or changed |
+| `401` | Missing or wrong password |
+| `422` | `original` is not `true`, or the infohash or title is invalid |
+| `503` | The search index is still being built; retry later |
+
+#### `GET /torznab/api`
+
+Torznab clients send the password as `?apikey=`. Keep MatchLab behind HTTPS,
+because the key is part of the URL.
+
+| Request | Result |
+| --- | --- |
+| `t=caps` | Capabilities (no key needed) |
+| `t=search` | Newest matched torrents, or a title search with `q` |
+| `t=movie&imdbid=` | Stored torrents without episode coordinates for that IMDb ID |
+| `t=tvsearch&imdbid=&season=&ep=` | Stored torrents whose SID range covers the season and episode; a torrent without coordinates matches every episode |
+
+`imdbid` is accepted with or without `tt`. `limit` (at most 100) and `offset`
+page the results. Each item carries the `infohash`, `magneturl`, `imdb` and
+`category` (2000 movies, 5000 TV) attributes. Unmatched torrents are stored but
+never returned. ASIDs are stored but not searchable, because Torznab has no
+AniDB parameter. The partner sends no size or seeders, so items have neither.
 
 ### Read-only parsing diagnostics feed
 

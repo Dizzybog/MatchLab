@@ -12,6 +12,8 @@
 | `MATCHLAB_ML_LIVE_REGEX_ENABLED` | `true` | Optional emergency opt-out: train without activating new regex rules |
 | `MATCHLAB_ML_CACHE_ENABLED` | `true` when ML is on | Optional opt-out for cached results |
 | `MATCHLAB_ML_CACHE_STATE_FILE` | `/data/ml-result-cache.sqlite3` | Advanced cache-path override |
+| `MATCHLAB_TORZNAB_PASSWORD` | Unset | Shared partner password (at least 32 bytes) for `/torznab/submit` and `/torznab/api`; both return 404 while it is unset or shorter |
+| `MATCHLAB_TORZNAB_DB` | `/data/torznab.sqlite3` | Database for partner-submitted torrents |
 | `MATCHLAB_COMMUNITY_LEARNING_ENABLED` | `false` | Enable optional GitHub reporting |
 | `MATCHLAB_COMMUNITY_GITHUB_TOKEN` | Unset | Fine-grained PAT with Issues Read/write on upstream (owner), or classic `public_repo` PAT for external contributors; validated on startup |
 

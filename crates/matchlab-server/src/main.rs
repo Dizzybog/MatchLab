@@ -31,6 +31,7 @@ mod learning_cache;
 mod ml_config;
 mod learned_regex;
 mod query_cache;
+mod torznab;
 use axum::{extract::{Query, State}, http::{StatusCode,header}, response::Redirect, routing::{get,post}, Json, Router};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
@@ -4969,6 +4970,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/alias",get(alias::get_alias).post(alias::post_alias))
         .route("/episode/resolve",get(episode_conversion::get_resolve).post(episode_conversion::post_resolve))
         .route("/parse",get(get_parse_request).post(parse_request))
+        .route("/torznab/submit",post(torznab::submit))
+        .route("/torznab/api",get(torznab::api))
         .route("/debug/match",post(debug_request))
         .route("/debug/match/strict",post(strict_debug_request))
         .route("/api/dashboard/diagnose",post(dashboard_diagnose_request))
