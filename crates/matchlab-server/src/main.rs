@@ -3188,7 +3188,11 @@ fn diagnose_with_policy_mode(
             imdb_matcher::has_longer_title_evidence_in_release(
                 title,&req.title,&candidate.matched_title)
         }else{
-            imdb_matcher::release_continues_title_with(title,&req.title,&candidate.matched_title)
+            // Shorts, videos and single episodes only fill in where no film
+            // or series fits: "Dune (2021)", an Honest Trailers episode,
+            // must not overtake the film "Dune" by matching the year.
+            !matches!(candidate.media_type.as_str(),"short"|"tvShort"|"video"|"tvEpisode")
+            && imdb_matcher::release_continues_title_with(title,&req.title,&candidate.matched_title)
         });
     if let Some(position)=full_release_position{imdb[..=position].rotate_right(1);}
     let full_release_imdb=full_release_position.map(|_|imdb[0].imdb_id.clone());
@@ -4144,7 +4148,7 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // A semantic matcher change must invalidate old persistent ML match results,
 // even when metadata.sqlite3, learned regex rules and the strict-mode flag
 // are unchanged. Bump this revision when altering title/year eligibility.
-const MATCHER_SEMANTIC_REVISION:&str="anime-strict-and-series-preference-v8";
+const MATCHER_SEMANTIC_REVISION:&str="extras-never-promoted-by-continuation-v9";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
     format!("{metadata}:matcher={MATCHER_SEMANTIC_REVISION}:strict={strict}")
 }
@@ -5467,6 +5471,50 @@ mod tests {
         let selected=numbered.selected.expect("numbered title");
         assert_eq!(selected["imdb_id"],"tt9200006","{selected}");
         assert_ne!(selected["episode"],100,"{selected}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
+    }
+
+    #[test]
+    fn an_episode_titled_with_the_year_never_displaces_the_film(){
+        // IMDb's Honest Trailers episode "Dune (2021)" continues the parsed
+        // title "Dune" with the release year. That must not move the episode
+        // ahead of the film "Dune" (2021), which non-strict mode used to do.
+        let stamp=std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!(
+            "matchlab-extra-continuation-{}-{stamp}.sqlite3",std::process::id()));
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+                year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,
+                anidb_season INTEGER,tvdb_season INTEGER,
+                start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,
+                title_type TEXT,language TEXT);
+            INSERT INTO titles VALUES
+                ('tt9300001','Dune','dune',2021,'movie','',1,0,'movie'),
+                ('tt9300002','Dune (2021)','dune2021',2021,'movie','',1,0,'tvEpisode'),
+                ('tt9300003','Dune','dune',2021,'movie','',1,0,'tvEpisode');
+            INSERT INTO imdb_ratings VALUES('tt9300001',900000),('tt9300002',800),('tt9300003',50);").unwrap();
+        tantivy_search::warmup(&db).unwrap();
+        drop(db);
+        let req=||MatchRequest{
+            title:"Dune.2021.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-GRP".into(),
+            year:None,series:None};
+        for strict in [false,true] {
+            let diagnostic=if strict {with_strict_match_mode(||diagnose(&path,&req()))}
+                else{diagnose(&path,&req())}.unwrap();
+            let selected=diagnostic.selected.expect("film");
+            assert_eq!(selected["imdb_id"],"tt9300001","strict={strict}: {selected}");
+        }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
