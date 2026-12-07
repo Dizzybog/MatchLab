@@ -4148,7 +4148,7 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // A semantic matcher change must invalidate old persistent ML match results,
 // even when metadata.sqlite3, learned regex rules and the strict-mode flag
 // are unchanged. Bump this revision when altering title/year eligibility.
-const MATCHER_SEMANTIC_REVISION:&str="extras-never-promoted-by-continuation-v9";
+const MATCHER_SEMANTIC_REVISION:&str="native-script-title-keys-v10";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
     format!("{metadata}:matcher={MATCHER_SEMANTIC_REVISION}:strict={strict}")
 }
@@ -5514,6 +5514,150 @@ mod tests {
                 else{diagnose(&path,&req())}.unwrap();
             let selected=diagnostic.selected.expect("film");
             assert_eq!(selected["imdb_id"],"tt9300001","strict={strict}: {selected}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
+    }
+
+    #[test]
+    fn releases_titled_only_in_a_non_latin_script_match_the_native_aka(){
+        // IMDb akas in Cyrillic, Hanzi, kana, Hangul or Greek used to fold to an
+        // empty key and were dropped, so a release named only in that script
+        // found nothing. Keys come from clean_title, as the importer makes them.
+        let stamp=std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!(
+            "matchlab-native-script-{}-{stamp}.sqlite3",std::process::id()));
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+                year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,
+                anidb_season INTEGER,tvdb_season INTEGER,
+                start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,
+                title_type TEXT,language TEXT);").unwrap();
+        for (id,title,year,region,original,ordering) in [
+            ("tt0060153","Beregis avtomobilya",1966,"",1,0),
+            ("tt0060153","Берегись автомобиля",1966,"SUHH",0,1),
+            ("tt0060153","Beware of the Car",1966,"XWW",0,2),
+            ("tt0190332","Wo hu cang long",2000,"",1,0),
+            ("tt0190332","卧虎藏龙",2000,"CN",0,1),
+            ("tt0190332","Crouching Tiger, Hidden Dragon",2000,"US",0,2),
+            ("tt0245429","Sen to Chihiro no kamikakushi",2001,"",1,0),
+            ("tt0245429","千と千尋の神隠し",2001,"JP",0,1),
+            ("tt6751668","Gisaengchung",2019,"",1,0),
+            ("tt6751668","기생충",2019,"KR",0,1),
+            ("tt0057831","Alexis Zorbas",1964,"",1,0),
+            ("tt0057831","Αλέξης Ζορμπάς",1964,"GR",0,1),
+            ("tt1832382","Jodaeiye Nader az Simin",2011,"",1,0),
+            ("tt1832382","جدایی نادر از سیمین",2011,"IR",0,1),
+            ("tt1185416","Vals Im Bashir",2008,"",1,0),
+            ("tt1185416","ואלס עם באשיר",2008,"IL",0,1),
+            ("tt0112870","Dilwale Dulhania Le Jayenge",1995,"",1,0),
+            ("tt0112870","दिलवाले दुल्हनिया ले जायेंगे",1995,"IN",0,1),
+            ("tt0368909","Ong-Bak",2003,"",1,0),
+            ("tt0368909","องค์บาก",2003,"TH",0,1),
+        ]{
+            db.execute("INSERT INTO titles VALUES(?1,?2,?3,?4,'movie',?5,?6,?7,'movie')",
+                rusqlite::params![id,title,crate::imdb_matcher::clean_title(title),
+                    year,region,original,ordering]).unwrap();
+        }
+        db.execute_batch("INSERT INTO imdb_ratings VALUES('tt0060153',20000),
+            ('tt0190332',290000),('tt0245429',900000),('tt6751668',1000000),
+            ('tt0057831',30000),('tt1832382',260000),('tt1185416',60000),
+            ('tt0112870',80000),('tt0368909',80000);").unwrap();
+        tantivy_search::warmup(&db).unwrap();
+        drop(db);
+        for (release,id) in [
+            ("Берегись.автомобиля.1966.BDRip.1080p","tt0060153"),
+            ("Берегись автомобиля (1966) BDRip 720p","tt0060153"),
+            ("Beregis.avtomobilya.1966.BDRip.1080p","tt0060153"),
+            ("卧虎藏龙.2000.1080p.BluRay.x264","tt0190332"),
+            ("卧虎藏龙.Crouching.Tiger.Hidden.Dragon.2000.1080p.BluRay","tt0190332"),
+            ("千と千尋の神隠し.2001.1080p.BluRay","tt0245429"),
+            ("기생충.2019.1080p.WEB-DL","tt6751668"),
+            ("ΑΛΕΞΗΣ.ΖΟΡΜΠΑΣ.1964.DVDRip","tt0057831"),
+            ("جدایی.نادر.از.سیمین.2011.1080p.BluRay","tt1832382"),
+            ("ואלס.עם.באשיר.2008.720p.BluRay","tt1185416"),
+            ("दिलवाले.दुल्हनिया.ले.जायेंगे.1995.1080p.WEB-DL","tt0112870"),
+            ("องค์บาก.2003.1080p.BluRay","tt0368909"),
+        ]{
+            for strict in [false,true] {
+                let req=MatchRequest{title:release.into(),year:None,series:None};
+                let diagnostic=if strict {with_strict_match_mode(||diagnose(&path,&req))}
+                    else{diagnose(&path,&req)}.unwrap();
+                let selected=diagnostic.selected.clone()
+                    .unwrap_or_else(||panic!("strict={strict}: no match for {release}: parsed={} normalized={:?} cands={:?} reason={}",
+                        diagnostic.parsed,diagnostic.normalized_title,diagnostic.imdb_candidates.len(),diagnostic.reason));
+                assert_eq!(selected["imdb_id"],id,"strict={strict} {release}: {selected}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
+    }
+
+    #[test]
+    fn mixed_script_title_is_told_apart_by_its_unicode_words(){
+        // "BLEACH 千年血戦篇" and "X战警：逆转未来" share the ASCII keys "bleach" and
+        // "x" with other works. The key only finds candidates; the full Unicode
+        // words of the title pick the exact one, so no Unicode key is needed.
+        let stamp=std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!(
+            "matchlab-mixed-script-{}-{stamp}.sqlite3",std::process::id()));
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+                year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,
+                anidb_season INTEGER,tvdb_season INTEGER,
+                start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,
+                title_type TEXT,language TEXT);").unwrap();
+        for (id,title,region,original,ordering) in [
+            ("tt9400001","Bleach","",1,0),
+            ("tt9400002","Bleach: Sennen Kessen-hen","",1,0),
+            ("tt9400002","BLEACH 千年血戦篇","JP",0,1),
+            ("tt1877832","X-Men: Days of Future Past","",1,0),
+            ("tt1877832","X战警：逆转未来","CN",0,1),
+            ("tt9400003","X","",1,0),
+        ]{
+            db.execute("INSERT INTO titles VALUES(?1,?2,?3,2022,'movie',?4,?5,?6,'movie')",
+                rusqlite::params![id,title,crate::imdb_matcher::clean_title(title),
+                    region,original,ordering]).unwrap();
+        }
+        db.execute_batch("INSERT INTO imdb_ratings VALUES('tt9400001',90000),('tt9400002',9000),
+            ('tt1877832',800000),('tt9400003',90000);").unwrap();
+        tantivy_search::warmup(&db).unwrap();
+        drop(db);
+        for (release,id) in [
+            ("BLEACH.千年血戦篇.2022.1080p.WEB","tt9400002"),
+            ("BLEACH 千年血戦篇 1080p WEB","tt9400002"),
+            ("Bleach.2022.1080p.WEB","tt9400001"),
+            ("X战警：逆转未来.2022.1080p.BluRay","tt1877832"),
+            ("X战警.逆转未来.2022.1080p.BluRay","tt1877832"),
+        ]{
+            for strict in [false,true] {
+                let req=MatchRequest{title:release.into(),year:None,series:None};
+                let diagnostic=if strict {with_strict_match_mode(||diagnose(&path,&req))}
+                    else{diagnose(&path,&req)}.unwrap();
+                let selected=diagnostic.selected.clone()
+                    .unwrap_or_else(||panic!("strict={strict}: no match for {release}: parsed={}",diagnostic.parsed));
+                assert_eq!(selected["imdb_id"],id,"strict={strict} {release}: {selected}");
+            }
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();

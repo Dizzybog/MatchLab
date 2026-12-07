@@ -3,17 +3,54 @@
 use unicode_normalization::UnicodeNormalization;
 
 fn ascii_fold(input:&str)->String{
+    // NFKD leaves these Latin letters whole, so they would be dropped.
     let lower=input.to_lowercase()
         .replace('æ',"ae").replace('ø',"o").replace('œ',"oe")
-        .replace('ß',"ss");
+        .replace('ß',"ss").replace('ł',"l").replace('đ',"d")
+        .replace('ı',"i").replace('þ',"th").replace('ð',"d").replace('ħ',"h");
     lower.nfkd().filter(|c|c.is_ascii()).collect()
 }
 
-pub fn clean_title(input:&str)->String{
-    let ascii=ascii_fold(input);
-    ascii.split(|c:char|!c.is_ascii_alphanumeric())
+fn ascii_words(input:&str)->Vec<String>{
+    ascii_fold(input).split(|c:char|!c.is_ascii_alphanumeric())
         .filter(|word|!word.is_empty() && *word!="and")
+        .map(str::to_owned).collect()
+}
+
+/// Greek, Cyrillic, CJK and other scripts that the compact ASCII key drops.
+/// Accented Latin letters fold to ASCII and are not affected.
+pub(crate) fn is_non_latin_letter(c:char)->bool{
+    c.is_alphabetic() && c>='\u{0370}' && !('\u{1E00}'..='\u{1EFF}').contains(&c)
+}
+
+/// Every word in its own script: Latin words fold to ASCII as before, words
+/// in another script (Cyrillic, Greek, CJK, Hangul, Arabic, Hebrew, Thai,
+/// Devanagari, ...) keep their letters. Only Latin-style accents are dropped
+/// there (Greek tonos, Cyrillic ё/й), so "ΖΟΡΜΠΑΣ" == "Ζορμπάς"; Indic, Thai
+/// and kana marks carry letters and stay.
+pub fn all_script_words(input:&str)->Vec<String>{
+    let native=input.to_lowercase().replace('ς',"σ").nfkd()
+        .filter(|c|!('\u{300}'..='\u{36f}').contains(c)).nfc().collect::<String>();
+    native.split(|c:char|!c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c))
+        .flat_map(|word|if word.chars().any(is_non_latin_letter){vec![word.to_owned()]}
+            else{ascii_words(word)})
+        .filter(|word|!word.is_empty())
         .collect()
+}
+
+/// A title with any Latin letter keeps its ASCII key ("BLEACH 千年血戦篇" ==
+/// "Bleach"). A title only in another script used to fold to nothing and was
+/// dropped; it now keeps its own letters, so "Берегись автомобиля" meets the
+/// same IMDb aka.
+fn title_words(input:&str)->Vec<String>{
+    let ascii=ascii_words(input);
+    if ascii.iter().any(|word|word.bytes().any(|b|b.is_ascii_alphabetic())){return ascii;}
+    let native=all_script_words(input);
+    if native.iter().any(|word|word.chars().any(is_non_latin_letter)){native}else{ascii}
+}
+
+pub fn clean_title(input:&str)->String{
+    title_words(input).concat()
 }
 
 /// Count the title's original words before Tantivy's compact ASCII key
@@ -46,10 +83,7 @@ pub fn title_word_count(input:&str)->usize{
 pub fn clean_words(input:&str)->Vec<String>{
     // AniDB uses ASCII backticks as apostrophes in official English names.
     // Possessives must agree on words as well as the existing compact key.
-    let ascii=ascii_fold(input).replace(['\'','`'],"");
-    ascii.split(|c:char|!c.is_ascii_alphanumeric())
-        .filter(|word|!word.is_empty() && *word!="and")
-        .map(str::to_owned).collect()
+    title_words(&input.replace(['\'','`'],""))
 }
 
 #[cfg(test)]
@@ -92,5 +126,39 @@ mod tests{
         assert_eq!(title_word_count("Ame\u{301}lie"),1);
         assert_eq!(title_word_count("Pokémon"),title_word_count("Poke\u{301}mon"));
         assert_eq!(title_word_count("..."),0);
+    }
+    #[test]
+    fn non_latin_titles_keep_their_own_letters(){
+        for (title,key) in [
+            ("Берегись автомобиля","берегисьавтомобиля"),
+            ("БЕРЕГИСЬ.АВТОМОБИЛЯ","берегисьавтомобиля"),
+            ("Ёлки","елки"),("Елки","елки"),("ΖΟΡΜΠΑΣ","ζορμπασ"),
+            ("Берегись автомобиля 2","берегисьавтомобиля2"),
+            ("Иди и смотри","идиисмотри"),
+            ("卧虎藏龙","卧虎藏龙"),
+            ("千と千尋の神隠し","千と千尋の神隠し"),
+            ("기생충","기생충"),
+            ("Ζορμπάς","ζορμπασ"),
+            ("انفصال نادر از سیمین","انفصالنادرازسیمین"),
+            ("ואלס עם באשיר","ואלסעםבאשיר"),
+            ("दिलवाले दुल्हनिया ले जायेंगे","दिलवालेदुल्हनियालेजायेंगे"),
+            ("องค์บาก","องค์บาก"),
+            ("ლურჯა მთები","ლურჯამთები"),
+            ("ＡＢＣ","abc"),
+        ]{
+            assert_eq!(clean_title(title),key,"{title}");
+            assert_eq!(clean_words(title).concat(),key,"{title}");
+        }
+        // Latin keys are unchanged; Latin letters win over another script.
+        assert_eq!(clean_title("BLEACH 千年血戦篇"),"bleach");
+        assert_eq!(clean_title("Берегись автомобиля / Beware of the Car"),"bewareofthecar");
+        assert_eq!(clean_title("1917"),"1917");
+        assert_eq!(clean_title("..."),"");
+        assert_eq!(clean_words("Берегись автомобиля"),vec!["берегись","автомобиля"]);
+        assert_eq!(all_script_words("Берегись.автомобиля.1966.BDRip.and.Ślepnąc"),
+            vec!["берегись","автомобиля","1966","bdrip","slepnac"]);
+        // Letters NFKD keeps whole are folded instead of dropped.
+        assert_eq!(clean_title("Ślepnąc od świateł"),"slepnacodswiatel");
+        assert_eq!(clean_title("Đorđe Balašević"),"dordebalasevic");
     }
 }

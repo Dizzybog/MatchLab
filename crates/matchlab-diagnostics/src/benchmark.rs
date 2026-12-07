@@ -50,7 +50,7 @@ CREATE INDEX episode_by_anidb_order ON episode_map(anidb_id,tvdb_season,offset,s
 /// `bundled_animelists_override_marker`); a mismatch forces a refresh.
 pub const OVERRIDE_SALT: &str = "generic-implicit-animelists-v1";
 /// The server's `MAPPING_PIPELINE_REVISION`.
-pub const MAPPING_PIPELINE_REVISION: &str = "anibridge-mappings-v1";
+pub const MAPPING_PIPELINE_REVISION: &str = "native-script-title-keys-v2";
 
 /// FNV-1a over the mapping-pipeline revision, as the server records it.
 pub fn override_marker(_root: &Path) -> Result<String> {

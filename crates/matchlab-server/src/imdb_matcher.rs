@@ -175,7 +175,9 @@ pub(crate) fn semantic_words(raw:&str)->Vec<String>{
     use unicode_normalization::{UnicodeNormalization,char::is_combining_mark};
     let folded=raw.to_lowercase()
         .replace('æ',"ae").replace('ø',"o").replace('œ',"oe")
-        .replace('ß',"ss").replace(['\'','’','`'], "");
+        .replace('ß',"ss").replace(['\'','’','`'], "")
+        // "ΑΛΕΞΗΣ.ΖΟΡΜΠΑΣ" lowercases its first Σ to σ, not final ς: '.' is case-ignorable.
+        .replace('ς',"σ");
     let folded=folded.nfkd().filter(|c|!is_combining_mark(*c))
         .collect::<String>();
     folded.split(|c:char|!c.is_alphanumeric())
@@ -223,11 +225,7 @@ pub(crate) fn numeric_key_lost_title_words(key:&str,title:&str)->bool{
     !key.is_empty() && key.bytes().all(|b|b.is_ascii_digit())
         && title.chars().any(char::is_alphabetic)
 }
-/// Greek, Cyrillic, CJK and other scripts that the compact ASCII key drops.
-/// Accented Latin letters are folded by the key and are not affected.
-fn is_non_latin_letter(c:char)->bool{
-    c.is_alphabetic() && c>='\u{0370}' && !('\u{1E00}'..='\u{1EFF}').contains(&c)
-}
+use crate::title_normalization::is_non_latin_letter;
 fn non_latin_alias_words_in_release(row:&Aka,release_text:&str)->bool{
     // Nearly every alias is plain ASCII and has no such words to check.
     row.title.is_ascii() || row.words().iter()
@@ -723,7 +721,11 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     // parent/child path that is not a real IMDb title.
     let release_title=release_component_for_title(release_title,title);
     let key=clean_title(title);
-    let release=clean_title(release_title);
+    // A title key in another script must be found among the release's words in
+    // that script; the release's ASCII key would hold only "1966bdrip1080p".
+    let release_words=if key.is_ascii(){crate::title_normalization::clean_words(release_title)}
+        else{crate::title_normalization::all_script_words(release_title)};
+    let release=release_words.concat();
     if key.is_empty()||limit==0{return Ok((vec![],false));}
     // For a complete, verified source title of at least six normalized
     // characters, exact aliases form a safe first phase. A truncated parser
@@ -731,7 +733,6 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     // Otherwise the ordinary exhaustive discovery and global ranking stay
     // authoritative, including valid partial and reversed-title matches.
     let words=crate::title_normalization::clean_words(title);
-    let release_words=crate::title_normalization::clean_words(release_title);
     let mut rows=Vec::new();
     let mut ordinary_title_matches=HashSet::new();
     let mut country_title_matches=HashSet::new();
