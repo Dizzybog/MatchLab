@@ -433,11 +433,11 @@ pub fn import_animelists(db_path:&Path,source:&Path)->Result<u64,Box<dyn Error>>
     import_animelists_reader(db_path,BufReader::new(File::open(source)?))
 }
 
-/// Version of the episode-mapping pipeline (Anime-Lists, AniBridge, generic
-/// inference). A stable fingerprint in metadata_state lets the startup
+/// Version of the metadata pipeline: episode mappings (Anime-Lists, AniBridge,
+/// generic inference) and title keys (v2: non-Latin-only titles are kept). A stable fingerprint in metadata_state lets the startup
 /// scheduler rebuild an older volume once when this pipeline changes,
 /// without redownloading the catalog on every image upgrade or restart.
-pub(crate) const MAPPING_PIPELINE_REVISION:&str="anibridge-mappings-v1";
+pub(crate) const MAPPING_PIPELINE_REVISION:&str="native-script-title-keys-v2";
 pub(crate) fn bundled_animelists_override_marker()->String{
     let mut hash=0xcbf29ce484222325u64;
     for byte in MAPPING_PIPELINE_REVISION.as_bytes()
