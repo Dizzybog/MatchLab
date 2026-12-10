@@ -593,20 +593,24 @@ fn release_component_for_title<'a>(raw:&'a str,title:&str)->&'a str{
 // every comparison is needless CPU/allocation. Keep the owned-ID rank only
 // for the final cross-identity deterministic tie-break.
 fn rank_without_id(r:&Aka,year:Option<i32>,duplicate:bool,
-    country:Option<&str>,anidb:i32,votes:i64)->(i64,i32,i32,i64,i32){
+    country:Option<&str>,anidb:i32,votes:i64,worldwide:bool)->(i64,i32,i32,i64,i32){
     let distance=year.map_or(0,|y|(i64::from(r.year)-i64::from(y)).abs());
     // Explicit country overrides the default US region only for duplicate
     // aliases. IMDb names its British region GB; torrent markers use UK.
     let preferred=country.map(|code|if code=="UK"{"GB"}else{code});
+    // `worldwide`: without a country marker, IMDb's worldwide title (XWW)
+    // counts like the US one for a work that is far more popular than every
+    // work holding the title as its primary title. See `search`.
     let region=if !duplicate
-        || r.region.as_deref()==Some(preferred.unwrap_or("US")){0}else{1};
+        || r.region.as_deref()==Some(preferred.unwrap_or("US"))
+        || (worldwide&&country.is_none()&&r.region.as_deref()==Some("XWW")){0}else{1};
     let earliest_year=if r.year>0{r.year}else{i32::MAX};
     (distance,region,anidb,-votes,earliest_year)
 }
-fn rank(r:&Aka,year:Option<i32>,duplicate:bool,country:Option<&str>,anidb:i32,votes:i64)
-    ->(i64,i32,i32,i64,i32,String){
+fn rank(r:&Aka,year:Option<i32>,duplicate:bool,country:Option<&str>,anidb:i32,votes:i64,
+    worldwide:bool)->(i64,i32,i32,i64,i32,String){
     let (distance,region,anidb,negative_votes,earliest_year)=
-        rank_without_id(r,year,duplicate,country,anidb,votes);
+        rank_without_id(r,year,duplicate,country,anidb,votes,worldwide);
     (distance,region,anidb,negative_votes,earliest_year,r.imdb_id.clone())
 }
 // For a tied IMDb shortlist, the scalar ranker used one ratings query,
@@ -1282,13 +1286,22 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         // series/anime preference below is constant per work, so it is
         // added to the score only once every work's votes are known.
         let anidb=anidb_rank(&id,votes)*2;
+        // IMDb renamed BBC "Strike" (34k votes) to "C.B. Strike" everywhere
+        // but its worldwide (XWW) and a few regional rows, so a 49-vote
+        // "Strike!" with a US row won on region. A worldwide title counts as
+        // the default region only for a work with at least 100 times the
+        // votes of the best primary-title holder: an XWW nickname ("Sunny"
+        // for It's Always Sunny, 24x) or an obscure XWW alias still loses
+        // to the work that carries the title as its own.
+        let worldwide=needs_primary_votes&&!primary_hits.contains(&id)
+            &&votes>=primary_votes.max(1).saturating_mul(100);
         let (best,fit)=aliases.into_iter().min_by(|(a,fit_a),(b,fit_b)|
-            (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes),
+            (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes,worldwide),
                 a.ordering,&a.title)
-            .cmp(&(*fit_b,rank_without_id(b,year,duplicates.contains(&b.clean),country,anidb,votes),
+            .cmp(&(*fit_b,rank_without_id(b,year,duplicates.contains(&b.clean),country,anidb,votes,worldwide),
                 b.ordering,&b.title))
         ).unwrap();
-        let score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes));
+        let score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes,worldwide));
         work_votes.push(votes);
         output.push((score,Match{imdb_id:id,title:best.title.clone(),year:best.year,
             category:best.category,matched_title:best.title,anime_ids:ids,media_type:best.media_type}));
@@ -2301,40 +2314,40 @@ mod tests{
         let no_exact=candidate("ttno",2020,"NO");
         let no_old=candidate("ttno",2018,"NO");
         // An explicit release year always beats popularity and region.
-        assert!(rank(&no_exact,Some(2020),true,None,0,1)
-            <rank(&us_old,Some(2020),true,None,0,1_000_000));
+        assert!(rank(&no_exact,Some(2020),true,None,0,1,false)
+            <rank(&us_old,Some(2020),true,None,0,1_000_000,false));
         // Region wins ahead of popularity even without a country marker.
-        assert!(rank(&us_old,Some(2018),true,None,0,1)
-            <rank(&no_old,Some(2018),true,None,0,1_000_000));
-        assert!(rank(&us_old,None,true,None,0,1)
-            <rank(&no_old,None,true,None,0,1_000_000));
+        assert!(rank(&us_old,Some(2018),true,None,0,1,false)
+            <rank(&no_old,Some(2018),true,None,0,1_000_000,false));
+        assert!(rank(&us_old,None,true,None,0,1,false)
+            <rank(&no_old,None,true,None,0,1_000_000,false));
         // Explicit country qualifier: prefer the requested region first.
-        assert!(rank(&us_old,Some(2018),true,Some("US"),0,1)
-            <rank(&no_old,Some(2018),true,Some("US"),0,1_000_000));
-        assert!(rank(&no_old,None,true,Some("NO"),0,1)
-            <rank(&us_old,None,true,Some("NO"),0,1_000_000));
+        assert!(rank(&us_old,Some(2018),true,Some("US"),0,1,false)
+            <rank(&no_old,Some(2018),true,Some("US"),0,1_000_000,false));
+        assert!(rank(&no_old,None,true,Some("NO"),0,1,false)
+            <rank(&us_old,None,true,Some("NO"),0,1_000_000,false));
         // British releases use IMDb's GB regional title code.
         let british=candidate("ttgb",2018,"GB");
-        assert!(rank(&british,None,true,Some("UK"),0,1)
-            <rank(&us_old,None,true,Some("UK"),0,1_000_000));
+        assert!(rank(&british,None,true,Some("UK"),0,1,false)
+            <rank(&us_old,None,true,Some("UK"),0,1_000_000,false));
         // An exact AniDB title crosswalk outranks IMDb popularity.
-        assert!(rank(&us_old,None,true,None,0,1)
-            <rank(&no_old,None,false,None,1,1_000_000));
+        assert!(rank(&us_old,None,true,None,0,1,false)
+            <rank(&no_old,None,false,None,1,1_000_000,false));
         // If region is not applicable, votes alone lead.
-        assert!(rank(&no_old,Some(2018),false,None,0,2)
-            <rank(&us_old,Some(2018),false,None,0,1));
+        assert!(rank(&no_old,Some(2018),false,None,0,2,false)
+            <rank(&us_old,Some(2018),false,None,0,1,false));
         // A complete vote/region/year-distance tie favors the earliest year.
-        assert!(rank(&us_old,None,true,None,0,100)
-            <rank(&candidate("ttnew",2020,"US"),None,true,None,0,100));
+        assert!(rank(&us_old,None,true,None,0,100,false)
+            <rank(&candidate("ttnew",2020,"US"),None,true,None,0,100,false));
         // The same applies when two years are equally close to the given year.
-        assert!(rank(&us_old,Some(2019),true,None,0,100)
-            <rank(&candidate("ttnew",2020,"US"),Some(2019),true,None,0,100));
+        assert!(rank(&us_old,Some(2019),true,None,0,100,false)
+            <rank(&candidate("ttnew",2020,"US"),Some(2019),true,None,0,100,false));
         // An unknown metadata year is not preferred as the earliest known.
-        assert!(rank(&us_old,None,true,None,0,100)
-            <rank(&candidate("ttmissing",0,"US"),None,true,None,0,100));
+        assert!(rank(&us_old,None,true,None,0,100,false)
+            <rank(&candidate("ttmissing",0,"US"),None,true,None,0,100,false));
         // IMDb ID makes exact ties deterministic, but is not a semantic score.
-        assert!(rank(&candidate("ttaaa",2020,"US"),None,true,None,0,100)
-            <rank(&candidate("ttbbb",2020,"US"),None,true,None,0,100));
+        assert!(rank(&candidate("ttaaa",2020,"US"),None,true,None,0,100,false)
+            <rank(&candidate("ttbbb",2020,"US"),None,true,None,0,100,false));
     }
 
     #[test]
@@ -2369,6 +2382,38 @@ mod tests{
                 "Example.Norge.1080p",false,3).unwrap();
             assert_eq!(no[0].imdb_id,"ttno");
         }
+    }
+
+    #[test]
+    fn worldwide_title_counts_as_default_region(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT);
+            INSERT INTO titles VALUES
+                ('ttnew','Example!','example',2026,'movie','',1,0,'movie'),
+                ('ttnew','Example!','example',2026,'movie','US',0,1,'movie'),
+                ('ttbbc','Other Name','othername',2017,'movie','',1,0,'movie'),
+                ('ttbbc','Other Name','othername',2017,'movie','US',0,1,'movie'),
+                ('ttbbc','Example','example',2017,'movie','XWW',0,2,'movie'),
+                ('ttbbc','Example','example',2017,'movie','CA',0,3,'movie');
+            INSERT INTO imdb_ratings VALUES('ttnew',49),('ttbbc',34033);")
+            .unwrap();
+        // No country marker: the worldwide title ties with the US one on
+        // region, so votes decide.
+        let found=search(&db,"Example",None,false,0,"Example.1080p",false,2).unwrap();
+        assert_eq!(found[0].imdb_id,"ttbbc");
+        // An explicit US marker still prefers the US title.
+        let us=search(&db,"Example",None,false,0,"Example.US.1080p",false,2).unwrap();
+        assert_eq!(us[0].imdb_id,"ttnew");
+        // Under 100x the primary holder's votes, an XWW alias (a nickname
+        // such as "Sunny" for It's Always Sunny) does not outrank the work
+        // that carries the title as its own.
+        db.execute("UPDATE imdb_ratings SET num_votes=1000 WHERE imdb_id='ttnew'",[]).unwrap();
+        let close=search(&db,"Example",None,false,0,"Example.1080p",false,2).unwrap();
+        assert_eq!(close[0].imdb_id,"ttnew");
     }
 
     #[test]
