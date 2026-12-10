@@ -1292,9 +1292,18 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         // the default region only for a work with at least 100 times the
         // votes of the best primary-title holder: an XWW nickname ("Sunny"
         // for It's Always Sunny, 24x) or an obscure XWW alias still loses
-        // to the work that carries the title as its own.
+        // to the work that carries the title as its own. The title must also
+        // be whole words of the work's own primary title: XWW also holds
+        // literal translations ("Twine" for The World Is Not Enough, "Story"
+        // for Kahaani) that are not the name releases use.
         let worldwide=needs_primary_votes&&!primary_hits.contains(&id)
-            &&votes>=primary_votes.max(1).saturating_mul(100);
+            &&votes>=primary_votes.max(1).saturating_mul(100)
+            &&!semantic_release.is_empty()
+            &&crate::tantivy_search::titles_by_ids(db,std::slice::from_ref(&id))
+                .map_err(index_error)?.iter()
+                .filter(|t|t.ordering==0&&t.region.as_deref().unwrap_or("").is_empty())
+                .any(|t|semantic_words(&t.title).windows(semantic_release.len())
+                    .any(|w|w==semantic_release.as_slice()));
         let (best,fit)=aliases.into_iter().min_by(|(a,fit_a),(b,fit_b)|
             (*fit_a,rank_without_id(a,year,duplicates.contains(&a.clean),country,anidb,votes,worldwide),
                 a.ordering,&a.title)
@@ -2395,25 +2404,38 @@ mod tests{
             INSERT INTO titles VALUES
                 ('ttnew','Example!','example',2026,'movie','',1,0,'movie'),
                 ('ttnew','Example!','example',2026,'movie','US',0,1,'movie'),
-                ('ttbbc','Other Name','othername',2017,'movie','',1,0,'movie'),
-                ('ttbbc','Other Name','othername',2017,'movie','US',0,1,'movie'),
+                ('ttbbc','C.B. Example','cbexample',2017,'movie','',1,0,'movie'),
+                ('ttbbc','C.B. Example','cbexample',2017,'movie','US',0,1,'movie'),
+                ('tttr','Other Name','othername',2015,'movie','',1,0,'movie'),
+                ('tttr','Other Name','othername',2015,'movie','US',0,1,'movie'),
+                ('tttr','Example','example',2015,'movie','XWW',0,2,'movie'),
                 ('ttbbc','Example','example',2017,'movie','XWW',0,2,'movie'),
                 ('ttbbc','Example','example',2017,'movie','CA',0,3,'movie');
-            INSERT INTO imdb_ratings VALUES('ttnew',49),('ttbbc',34033);")
+            INSERT INTO imdb_ratings VALUES('ttnew',49),('ttbbc',34033),('tttr',20000);")
             .unwrap();
+        // Production matches in strict mode, which keeps "C.B. Example" an
+        // exact holder of the "Example" alias.
+        let find=|release:&str|search_inner_mode(&db,"Example",None,false,0,release,false,3,
+            false,true).unwrap().0;
         // No country marker: the worldwide title ties with the US one on
         // region, so votes decide.
-        let found=search(&db,"Example",None,false,0,"Example.1080p",false,2).unwrap();
+        let found=find("Example.1080p");
         assert_eq!(found[0].imdb_id,"ttbbc");
         // An explicit US marker still prefers the US title.
-        let us=search(&db,"Example",None,false,0,"Example.US.1080p",false,2).unwrap();
+        let us=find("Example.US.1080p");
         assert_eq!(us[0].imdb_id,"ttnew");
         // Under 100x the primary holder's votes, an XWW alias (a nickname
         // such as "Sunny" for It's Always Sunny) does not outrank the work
         // that carries the title as its own.
         db.execute("UPDATE imdb_ratings SET num_votes=1000 WHERE imdb_id='ttnew'",[]).unwrap();
-        let close=search(&db,"Example",None,false,0,"Example.1080p",false,2).unwrap();
+        let close=find("Example.1080p");
         assert_eq!(close[0].imdb_id,"ttnew");
+        // An XWW translation that is not part of the work's own primary
+        // title ("Twine" for The World Is Not Enough) never counts.
+        db.execute("UPDATE imdb_ratings SET num_votes=49 WHERE imdb_id='ttnew'",[]).unwrap();
+        db.execute("DELETE FROM titles WHERE imdb_id='ttbbc'",[]).unwrap();
+        let translated=find("Example.1080p");
+        assert_eq!(translated[0].imdb_id,"ttnew");
     }
 
     #[test]
