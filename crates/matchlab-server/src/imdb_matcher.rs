@@ -1172,6 +1172,20 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
                     country_title_matches.contains(&(a.imdb_id.clone(),a.title.clone()))))
                 && forms.iter().any(|words|keys.contains(&clean_title(&words.join(" ")))));
             if qualified_canonical {continue;}
+            // IMDb renamed BBC "Strike" to "C.B. Strike" but kept "Strike" as
+            // its worldwide (XWW) title. That is a rename, not a shortened
+            // AKA: keep it exact for a work with at least 100 times the votes
+            // of every canonical owner, as the worldwide region rule requires.
+            let votes_of=|id:&str|->i64{db.query_row_cached(
+                "SELECT num_votes FROM imdb_ratings WHERE imdb_id=?1",[id],|r|r.get(0))
+                .optional().unwrap_or(None).unwrap_or(0)};
+            let worldwide_rename=groups.get(&id).is_some_and(|aliases|aliases.iter()
+                .any(|(a,fit)|fit.tier==0&&a.region.as_deref()==Some("XWW")))
+                &&votes_of(&id)>=full_titles.iter()
+                    .filter(|(_,forms)|forms.iter().any(|full|full==&semantic_release))
+                    .map(|(owner,_)|votes_of(owner)).max().unwrap_or(0).max(1)
+                    .saturating_mul(100);
+            if worldwide_rename {continue;}
             // Penalize a demonstrably shortened name, but NOT unrelated
             // translated aliases (e.g. exact English vs Japanese main title).
             let extension=forms.iter()
@@ -2421,6 +2435,11 @@ mod tests{
         // region, so votes decide.
         let found=find("Example.1080p");
         assert_eq!(found[0].imdb_id,"ttbbc");
+        // Broad (non-strict) matching must not demote the renamed work as a
+        // shortened alias of "Example!" before the region rule applies.
+        let broad=search_inner_mode(&db,"Example",None,false,0,"Example.1080p",false,3,
+            false,false).unwrap().0;
+        assert_eq!(broad[0].imdb_id,"ttbbc");
         // An explicit US marker still prefers the US title.
         let us=find("Example.US.1080p");
         assert_eq!(us[0].imdb_id,"ttnew");
