@@ -90,7 +90,7 @@ pub fn clean_words(input:&str)->Vec<String>{
 /// them: ISO 9 without diacritics ("Конец света" -> "Konec sveta"), the
 /// Czech style with ch for х, and the English style ("Konets sveta").
 /// Empty when the title has no Cyrillic letter.
-pub fn cyrillic_romanizations(title:&str)->Vec<String>{
+fn cyrillic_romanizations(title:&str)->Vec<String>{
     fn letter(c:char,english:bool,czech:bool)->Option<&'static str>{
         Some(match c {
             'а'=>"a",'б'=>"b",'в'=>"v",'г'|'ґ'=>"g",'д'=>"d",'е'|'ё'|'э'=>"e",'з'=>"z",
@@ -131,9 +131,110 @@ pub fn cyrillic_romanizations(title:&str)->Vec<String>{
     out
 }
 
+/// Every Latin spelling releases use for a Cyrillic, Greek or Korean title.
+/// Empty when the title has none of those scripts.
+pub fn latin_romanizations(title:&str)->Vec<String>{
+    let mut out=cyrillic_romanizations(title);
+    for spelled in greek_romanizations(title).into_iter().chain(hangul_romanization(title)){
+        if !out.contains(&spelled){out.push(spelled);}
+    }
+    out
+}
+
+/// Greek in ELOT 743 without accents ("Ο Θίασος" -> "O Thiasos") and in
+/// the phonetic Greeklish releases also use (υ -> i, χ -> h, μπ -> b, ντ -> d).
+fn greek_romanizations(title:&str)->Vec<String>{
+    if !title.chars().any(|c|('\u{370}'..='\u{3ff}').contains(&c)){return Vec::new();}
+    // Drop tonos and dialytika, keep each letter's case.
+    let chars:Vec<char>=title.nfd().filter(|c|!('\u{300}'..='\u{36f}').contains(c)).collect();
+    let lower:Vec<char>=chars.iter().map(|c|c.to_lowercase().next().unwrap_or(*c)).collect();
+    let mut out:Vec<String>=Vec::new();
+    for phonetic in [false,true]{
+        let mut spelled=String::new();
+        let mut i=0;
+        while i<lower.len(){
+            let (c,next)=(lower[i],lower.get(i+1).copied());
+            let (latin,used):(&str,usize)=match (c,next){
+                ('ο',Some('υ'))=>("ou",2),
+                ('α',Some('υ'))=>("av",2),
+                ('ε',Some('υ'))=>("ev",2),
+                ('μ',Some('π'))=>(if phonetic{"b"}else{"mp"},2),
+                ('ν',Some('τ'))=>(if phonetic{"d"}else{"nt"},2),
+                ('γ',Some('γ'))=>("ng",2),
+                ('γ',Some('κ'))=>(if phonetic{"g"}else{"gk"},2),
+                ('γ',Some('χ'|'ξ'))=>("n",1),
+                _=>(match c {
+                    'α'=>"a",'β'=>"v",'γ'=>"g",'δ'=>"d",'ε'=>"e",'ζ'=>"z",'η'|'ι'=>"i",
+                    'θ'=>"th",'κ'=>"k",'λ'=>"l",'μ'=>"m",'ν'=>"n",'ξ'=>"x",'ο'|'ω'=>"o",
+                    'π'=>"p",'ρ'=>"r",'σ'|'ς'=>"s",'τ'=>"t",'φ'=>"f",'ψ'=>"ps",
+                    'υ'=>if phonetic{"i"}else{"y"},
+                    'χ'=>if phonetic{"h"}else{"ch"},
+                    _=>{spelled.push(chars[i]);i+=1;continue}
+                },1),
+            };
+            push_cased(&mut spelled,latin,chars[i]!=lower[i]);
+            i+=used;
+        }
+        if !out.contains(&spelled){out.push(spelled);}
+    }
+    out
+}
+
+/// Korean in the Revised Romanization ("기생충" -> "Gisaengchung"). A final
+/// consonant before a silent ㅇ moves to the next syllable ("한국어" ->
+/// "Hangugeo"), and ㄹㄹ is ll.
+fn hangul_romanization(title:&str)->Option<String>{
+    const INITIAL:[&str;19]=["g","kk","n","d","tt","r","m","b","pp","s","ss","","j","jj","ch","k","t","p","h"];
+    const VOWEL:[&str;21]=["a","ae","ya","yae","eo","e","yeo","ye","o","wa","wae","oe","yo","u","wo","we","wi","yu","eu","ui","i"];
+    const FINAL:[&str;28]=["","k","k","k","n","n","n","t","l","k","m","l","l","l","p","l","m","p","p","t","t","ng","t","t","k","t","p","t"];
+    const LINKED:[&str;28]=["","g","kk","ks","n","nj","n","d","r","lg","lm","lb","ls","lt","lp","r","m","b","ps","s","ss","ng","j","ch","k","t","p",""];
+    let syllable=|c:char|(('\u{ac00}'..='\u{d7a3}').contains(&c)).then(||c as usize-0xac00);
+    let chars:Vec<char>=title.nfc().collect();
+    if !chars.iter().any(|c|syllable(*c).is_some()){return None;}
+    let mut spelled=String::new();
+    for (i,c) in chars.iter().enumerate(){
+        let Some(s)=syllable(*c) else {spelled.push(*c);continue};
+        let (lead,vowel,tail)=(s/588,(s%588)/28,s%28);
+        let next=chars.get(i+1).and_then(|c|syllable(*c)).map(|n|n/588);
+        let prev_tail=i.checked_sub(1).and_then(|p|syllable(chars[p])).map(|p|p%28);
+        let lead=if lead==5 && prev_tail==Some(8){"l"}
+            else if prev_tail.is_some_and(|t|t!=0 && LINKED[t]!="") && lead==11{""}
+            else{INITIAL[lead]};
+        let tail=match next {
+            Some(11) if LINKED[tail]!=""=>LINKED[tail],
+            _=>FINAL[tail],
+        };
+        let word_start=i==0 || !chars[i-1].is_alphanumeric();
+        push_cased(&mut spelled,&format!("{lead}{}{tail}",VOWEL[vowel]),word_start);
+    }
+    Some(spelled)
+}
+
+fn push_cased(out:&mut String,latin:&str,upper:bool){
+    let mut chars=latin.chars();
+    match chars.next(){
+        Some(first) if upper=>{out.extend(first.to_uppercase());out.push_str(chars.as_str());}
+        Some(_)=>out.push_str(latin),
+        None=>{}
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn greek_and_korean_titles_get_their_latin_spellings(){
+        assert_eq!(latin_romanizations("Ο Θίασος"),vec!["O Thiasos"]);
+        assert_eq!(latin_romanizations("Ψυχή"),vec!["Psychi","Psihi"]);
+        assert_eq!(latin_romanizations("Μπαμπάς"),vec!["Mpampas","Babas"]);
+        assert_eq!(latin_romanizations("Ευτυχία"),vec!["Evtychia","Evtihia"]);
+        assert_eq!(latin_romanizations("기생충"),vec!["Gisaengchung"]);
+        assert_eq!(latin_romanizations("한국어"),vec!["Hangugeo"]);
+        assert_eq!(latin_romanizations("오징어 게임"),vec!["Ojingeo Geim"]);
+        assert_eq!(latin_romanizations("별에서 온 그대"),vec!["Byeoreseo On Geudae"]);
+        assert_eq!(latin_romanizations("Конец света"),vec!["Konec sveta","Konets sveta"]);
+        assert!(latin_romanizations("千と千尋の神隠し").is_empty());
+    }
     #[test]
     fn cyrillic_titles_get_each_common_latin_spelling(){
         assert_eq!(cyrillic_romanizations("Конец света"),
