@@ -86,9 +86,65 @@ pub fn clean_words(input:&str)->Vec<String>{
     title_words(&input.replace(['\'','`'],""))
 }
 
+/// Latin spellings of a Cyrillic title, in the three ways releases write
+/// them: ISO 9 without diacritics ("Конец света" -> "Konec sveta"), the
+/// Czech style with ch for х, and the English style ("Konets sveta").
+/// Empty when the title has no Cyrillic letter.
+pub fn cyrillic_romanizations(title:&str)->Vec<String>{
+    fn letter(c:char,english:bool,czech:bool)->Option<&'static str>{
+        Some(match c {
+            'а'=>"a",'б'=>"b",'в'=>"v",'г'|'ґ'=>"g",'д'=>"d",'е'|'ё'|'э'=>"e",'з'=>"z",
+            'и'=>"i",'і'=>"i",'к'=>"k",'л'=>"l",'м'=>"m",'н'=>"n",'о'=>"o",'п'=>"p",
+            'р'=>"r",'с'=>"s",'т'=>"t",'у'=>"u",'ф'=>"f",'ы'=>"y",'ъ'|'ь'=>"",
+            'ж'=>if english{"zh"}else{"z"},
+            'й'=>if english{"y"}else{"j"},
+            'х'=>if english{"kh"}else if czech{"ch"}else{"h"},
+            'ц'=>if english{"ts"}else{"c"},
+            'ч'=>if english{"ch"}else{"c"},
+            'ш'=>if english{"sh"}else{"s"},
+            'щ'=>if english{"shch"}else{"sc"},
+            'ю'=>if english{"yu"}else{"ju"},
+            'я'=>if english{"ya"}else{"ja"},
+            'є'=>if english{"ye"}else{"je"},
+            'ї'=>if english{"yi"}else{"ji"},
+            _=>return None,
+        })
+    }
+    if !title.chars().any(|c|('\u{400}'..='\u{4ff}').contains(&c)){return Vec::new();}
+    let title=title.nfc().collect::<String>();
+    let mut out:Vec<String>=Vec::new();
+    for (english,czech) in [(false,false),(false,true),(true,false)]{
+        let mut spelled=String::new();
+        for c in title.chars(){
+            let lower=c.to_lowercase().next().unwrap_or(c);
+            match letter(lower,english,czech){
+                Some(latin) if c!=lower=>{
+                    let mut chars=latin.chars();
+                    if let Some(first)=chars.next(){spelled.extend(first.to_uppercase());spelled.push_str(chars.as_str());}
+                }
+                Some(latin)=>spelled.push_str(latin),
+                None=>spelled.push(c),
+            }
+        }
+        if !out.contains(&spelled){out.push(spelled);}
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cyrillic_titles_get_each_common_latin_spelling(){
+        assert_eq!(cyrillic_romanizations("Конец света"),
+            vec!["Konec sveta","Konets sveta"]);
+        assert_eq!(cyrillic_romanizations("Хороший мальчик"),
+            vec!["Horosij malcik","Chorosij malcik","Khoroshiy malchik"]);
+        assert_eq!(cyrillic_romanizations("Звёздные войны: Эпизод IV"),
+            vec!["Zvezdnye vojny: Epizod IV","Zvezdnye voyny: Epizod IV"]);
+        assert!(cyrillic_romanizations("Konets sveta").is_empty());
+        assert!(cyrillic_romanizations("千と千尋の神隠し").is_empty());
+    }
     #[test]
     fn normalizes_both_matcher_domains_identically(){
         assert_eq!(clean_title("Bleach 320"),"bleach320");
