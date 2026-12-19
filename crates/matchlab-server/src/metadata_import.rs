@@ -175,9 +175,17 @@ fn import_imdb_with_index_plan(
                 if key.is_empty(){continue}
                 let reg=r.get(region).unwrap_or("");
                 let reg=if reg==r"\N"{""}else{reg};
-                insert.execute(params![r.get(id).unwrap_or(""),title,key,reg,
-                    i32::from(r.get(original)==Some("1")),
-                    r.get(ordering).unwrap_or("0").parse::<i64>().unwrap_or(0)])?;
+                let (id,is_original)=(r.get(id).unwrap_or(""),i32::from(r.get(original)==Some("1")));
+                let ordering=r.get(ordering).unwrap_or("0").parse::<i64>().unwrap_or(0);
+                insert.execute(params![id,title,key,reg,is_original,ordering])?;
+                // Releases spell Cyrillic, Greek and Korean titles in Latin letters,
+                // and not always the way IMDb's own Latin akas do ("Konec" vs "Konets").
+                for latin in crate::title_normalization::latin_romanizations(title){
+                    let latin_key=clean(&latin);
+                    if !latin_key.is_empty() && latin_key!=key{
+                        insert.execute(params![id,latin,latin_key,reg,is_original,ordering])?;
+                    }
+                }
             }
             if malformed_rows>0 {tracing::debug!(source="imdb_akas",malformed_rows,"skipped malformed metadata TSV records");}
             log_progress("imdb_akas",processed,started);
@@ -1593,6 +1601,51 @@ mod tests {
         assert_eq!(found.into_iter().collect::<Vec<_>>(),
             ["tt0000001","tt0000003","tt0000004","tt0000006"],
             "voted short/video/episode and a voted yearless film; no unvoted extras, games or yearless");
+        drop(db);
+        let _=fs::remove_dir_all(&folder);
+    }
+    #[test]
+    fn non_latin_akas_are_searchable_by_each_latin_spelling(){
+        let folder=std::env::temp_dir().join(format!("matchlab-cyrillic-{}-{}",
+            std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&folder).unwrap();
+        let input=|name:&str,contents:&str|{
+            let file=folder.join(name);
+            fs::write(&file,contents).unwrap();
+            file
+        };
+        let basics=input("basics.tsv","tconst\ttitleType\tprimaryTitle\toriginalTitle\tstartYear\n\
+            tt15530436\ttvSeries\tKonets sveta\tKonets sveta\t2022\n\
+            tt0468988\ttvMiniSeries\tStupen 7: Konec sveta\tStupen 7: Konec sveta\t2004\n\
+            tt6751668\tmovie\tParasite\tGisaengchung\t2019\n\
+            tt0072285\tmovie\tThe Travelling Players\tO thiasos\t1975\n");
+        let akas=input("akas.tsv","titleId\tordering\ttitle\tregion\tisOriginalTitle\n\
+            tt15530436\t1\tKonets sveta\t\\N\t1\n\
+            tt15530436\t11\tКонец света\tRU\t0\n\
+            tt6751668\t2\t기생충\tKR\t0\n\
+            tt0072285\t2\tΨυχή του θιάσου\tGR\t0\n");
+        let episodes=input("episodes.tsv","parentTconst\tseasonNumber\tepisodeNumber\n\
+            tt15530436\t1\t1\n");
+        // The refresh refuses empty anime sources, so they name an unrelated work.
+        let animeapi=input("animeapi.tsv","imdb\tanidb\tthetvdb\ttrakt_season\n\
+            tt1234567\t123\t456\t1\n");
+        let animelists=input("anime-list.xml",
+            "<anime-list><anime anidbid=\"123\" tvdbid=\"456\" imdbid=\"tt1234567\" \
+                defaulttvdbseason=\"1\" episodeoffset=\"0\"></anime></anime-list>");
+        let titles=input("anidb-titles.xml",
+            "<animetitles><anime aid=\"123\"><title type=\"main\" xml:lang=\"en\">Example Show</title></anime></animetitles>");
+        let db_path=folder.join("metadata.sqlite3");
+        refresh_from_files(&db_path,&basics,&akas,&episodes,&animeapi,&animelists,&titles).unwrap();
+        let db=Connection::open(&db_path).unwrap();
+        let found=crate::tantivy_search::title_aliases_exact(&db,"konecsveta").unwrap();
+        assert_eq!(found.iter().map(|t|(t.imdb_id.as_str(),t.title.as_str())).collect::<Vec<_>>(),
+            [("tt15530436","Konec sveta")],"only the Russian series is titled exactly Konec sveta");
+        let found=crate::tantivy_search::title_aliases_exact(&db,"konetssveta").unwrap();
+        assert!(found.iter().all(|t|t.imdb_id=="tt15530436"));
+        for (key,id) in [("gisaengchung","tt6751668"),("psychitouthiasou","tt0072285"),("psihitouthiasou","tt0072285")]{
+            let found=crate::tantivy_search::title_aliases_exact(&db,key).unwrap();
+            assert!(!found.is_empty() && found.iter().all(|t|t.imdb_id==id),"{key}");
+        }
         drop(db);
         let _=fs::remove_dir_all(&folder);
     }
