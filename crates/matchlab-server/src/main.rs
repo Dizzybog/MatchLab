@@ -4020,6 +4020,19 @@ fn diagnose_with_policy_mode(
             }
         }
     }
+    // An anime movie without an IMDb title: an exact alias of an AniDB work
+    // Anime-Lists marks as a movie stands alone, as the movie's episode 1.
+    if selected.is_none() && seasons.is_empty() && episodes.is_empty()
+        && req.series!=Some(true)
+        && verified_anidb_absolute.is_none() && verified_anidb_range.is_none()
+        && let Some(item)=anidb_matcher::match_movie(&db,title)?
+    {
+        selected=Some(json!({"imdb_id":null,"title":title,"category":"movie",
+            "season":null,"episode":null,
+            "anime":{"anidb_id":item.anidb_id,"episode":item.episode,"asid":item.asid()},
+            "anidb_independent_verified":true,
+            "match_source":"anidb_only_movie","parsed":parsed_value.clone()}));
+    }
     if let Some(winner)=selected.as_mut(){
         reconcile_series_coordinates(&db,winner,parsed)?;
         official_numbering_after_prologue(&db,winner,parsed)?;
@@ -5748,6 +5761,45 @@ mod tests {
         for release in ["Raging.2008.720p.WEB.x264-GRP",
             "Lonely.Giants.2021.720p.WEBRip.x264-GRP"] {
             assert!(winner(release).is_some(),"{release} still matches");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
+    }
+
+    #[test]
+    fn anidb_only_movie_matches_by_exact_alias(){
+        let stamp=std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!(
+            "matchlab-anidb-movie-{}-{stamp}.sqlite3",std::process::id()));
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+                year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE season_episodes(imdb_id TEXT,season INTEGER,
+                episode_count INTEGER,max_episode INTEGER);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,
+                tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,
+                anidb_season INTEGER,tvdb_season INTEGER,
+                start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,
+                title_type TEXT,language TEXT);
+            CREATE TABLE anidb_movies(anidb_id TEXT PRIMARY KEY);
+            INSERT INTO anidb_titles VALUES('1855','Guilstein','guilstein','main','x-jat'),
+                ('2000','Guilstein Saga','guilsteinsaga','main','x-jat');
+            INSERT INTO anidb_movies VALUES('1855');").unwrap();
+        tantivy_search::warmup(&db).unwrap();
+        drop(db);
+        let public=|title:&str|public_match_response(diagnose(&path,&MatchRequest{
+            title:title.into(),year:None,series:None}).unwrap().selected);
+        assert_eq!(public("Guilstein.1994.DVDRip.x264"),json!({"sid_start":null,"sid_end":null,
+            "asid_start":"1855:1","asid_end":"1855:1"}));
+        // Episodes, and AniDB works not marked as movies, are not movies.
+        for title in ["Guilstein.S01E03.720p","Guilstein Saga 1994 DVDRip"]{
+            assert_eq!(public(title)["asid_start"],Value::Null,"{title}");
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
