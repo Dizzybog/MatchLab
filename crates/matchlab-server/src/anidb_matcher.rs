@@ -163,6 +163,30 @@ pub fn match_season(
     Ok(winner)
 }
 
+/// The AniDB work is a movie by Anime-Lists. Metadata imported before
+/// movies were recorded has no anidb_movies table: then nothing is a movie.
+fn is_movie(db:&Connection,anidb_id:&str)->Result<bool,String>{
+    let found=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM anidb_movies WHERE anidb_id=?1)")
+        .and_then(|mut stmt|stmt.query_row([anidb_id],|r|r.get::<_,bool>(0)));
+    match found {
+        Ok(found)=>Ok(found),
+        Err(rusqlite::Error::SqliteFailure(..))=>Ok(false),
+        Err(error)=>Err(error.to_string()),
+    }
+}
+
+/// Exact title of an AniDB movie, for a film without an IMDb title. A movie
+/// is its own episode 1. Several movies sharing the alias are ambiguous.
+pub fn match_movie(db:&Connection,title:&str)->Result<Option<VerifiedEpisode>,String>{
+    let mut winner=None;
+    for id in exact_anidb_ids(db,title)?{
+        if !is_movie(db,&id)?{continue;}
+        if winner.is_some(){return Ok(None);}
+        winner=Some(VerifiedEpisode{anidb_id:id,episode:1});
+    }
+    Ok(winner)
+}
+
 /// All episodes of an inferred absolute batch must be verified against the
 /// *same* AniDB work. Load each work's mappings once, not once per episode.
 pub fn match_absolute_range(

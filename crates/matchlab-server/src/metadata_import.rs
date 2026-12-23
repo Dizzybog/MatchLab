@@ -465,6 +465,10 @@ fn import_animelists_reader<R:std::io::BufRead>(
     let tx=db.transaction()?;
     let mut insert=tx.prepare_cached("INSERT INTO episode_map VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
     let mut links=tx.prepare_cached("INSERT OR IGNORE INTO anime_series_map VALUES(?1,?2,?3,0)")?;
+    // Anime-Lists marks a film with tvdbid="movie": the only evidence that an
+    // AniDB work without an IMDb title is a movie.
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS anidb_movies(anidb_id TEXT PRIMARY KEY)")?;
+    let mut movies=tx.prepare_cached("INSERT OR IGNORE INTO anidb_movies VALUES(?1)")?;
     let mut buf=Vec::new();
     let (mut aid,mut tvdb,mut imdb)=(String::new(),String::new(),String::new());
     let mut last_parts:std::collections::HashMap<(String,i64),(String,i64)>=std::collections::HashMap::new();
@@ -495,6 +499,9 @@ fn import_animelists_reader<R:std::io::BufRead>(
                         b"episodeoffset"=>default_offset=value.parse().unwrap_or(0),
                         _=>{}
                     }
+                }
+                if aid.parse::<u64>().unwrap_or(0)>0 && tvdb.eq_ignore_ascii_case("movie"){
+                    movies.execute(params![aid])?;
                 }
                 valid=aid.parse::<u64>().unwrap_or(0)>0 && tvdb.parse::<u64>().unwrap_or(0)>0;
                 if valid{
@@ -612,7 +619,7 @@ fn import_animelists_reader<R:std::io::BufRead>(
         tracing::debug!(source="animelists",invalid_imdb_ids,
             "ignored malformed IMDb identifiers during Anime-Lists import");
     }
-    drop(insert);drop(links);
+    drop(insert);drop(links);drop(movies);
     if count==0{return Err("Anime-Lists contained no episode mappings".into());}
     let now=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
     tx.execute("INSERT OR REPLACE INTO metadata_state VALUES(?1,?2,?3)",
@@ -1772,6 +1779,28 @@ mod tests {
         let db=Connection::open(&db_path).unwrap();
         let row:(i64,i64,i64,String)=db.query_row("SELECT start,end,offset,map FROM episode_map WHERE anidb_id='123'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
         assert_eq!(row,(3,7,12,"1-3;2-4".to_owned()));
+        drop(db);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
+    fn animelists_records_anidb_movies() {
+        let folder=std::env::temp_dir().join(format!("matchlab-movie-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&folder).unwrap();
+        let db_path=folder.join("test.sqlite3");
+        let xml_path=folder.join("anime-list.xml");
+        fs::write(&xml_path,br#"<anime-list><anime anidbid="123" tvdbid="456" defaulttvdbseason="1"></anime><anime anidbid="1855" tvdbid="movie" defaulttvdbseason="1"></anime></anime-list>"#).unwrap();
+        let db=Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE episode_map(anidb_id TEXT,tvdb_id TEXT,anidb_season INTEGER,tvdb_season INTEGER,start INTEGER,end INTEGER,offset INTEGER,map TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,tvdb_id TEXT,trakt_season INTEGER,PRIMARY KEY(imdb_id,anidb_id,tvdb_id,trakt_season));
+            CREATE TABLE metadata_state(source TEXT PRIMARY KEY,updated_at TEXT,row_count INTEGER);").unwrap();
+        drop(db);
+        assert_eq!(import_animelists(&db_path,&xml_path).unwrap(),1);
+        let db=Connection::open(&db_path).unwrap();
+        let movies:Vec<String>=db.prepare("SELECT anidb_id FROM anidb_movies").unwrap()
+            .query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(movies,["1855"]);
         drop(db);
         fs::remove_dir_all(&folder).unwrap();
     }
