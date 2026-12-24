@@ -311,7 +311,8 @@ fn title_fit(key:&str,words:&[String],release_words:&[String],row:&Aka,
     }
     let short=key.len().min(row.clean.len());
     let long=key.len().max(row.clean.len());
-    if short<4||short.saturating_mul(2)<long||long-short>16{return None;}
+    if short<4||short.saturating_mul(2)<long
+        ||long-short>crate::tantivy_search::MAX_EXTENSION{return None;}
     let unmatched_bp=((long-short) as u64*10_000/long as u64) as u32;
     // The parser can treat an immediately trailing number as technical
     // metadata even when it is part of an IMDb title: Televisionseries1.
@@ -782,10 +783,10 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         && discovered.iter().any(|row|
             row.clean==key && row.words()==semantic_content.as_slice()));
     if !exact_only && key.len()>=4{
-        discovered.extend(tantivy_aliases(db,&key,false)?);
-        if key.len()>=8{
-            discovered.extend(tantivy_aliases(db,&key,true)?);
-        }
+        // The filter below keeps only titles the release contains, so look
+        // those up instead of loading every title that extends the key.
+        discovered.extend(crate::tantivy_search::title_aliases_extending(db,&key,&release)
+            .map_err(index_error)?.into_iter().map(Aka::from));
         // The downstream TitleFit validator accepts only complete source
         // words. Query those edges directly rather than enumerating every
         // character-length substring in Tantivy's posting union.
@@ -813,8 +814,15 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     let mut extended_title_matches=HashSet::new();
     if !extended_keys.is_empty(){
         let max_title_words=semantic_content.len();
+        // The filter below keeps titles whose words begin or continue the
+        // release's content words, so their ASCII keys do the same. Two cases
+        // break that: a key in another script, and "and" next to an apostrophe
+        // ("D'And"), which the key drops but the words keep.
+        let content=clean_title(&semantic_content.join(" "));
+        let content=(content.is_ascii()
+            && !semantic_content.iter().any(|word|word.contains("and"))).then_some(content);
         let found=crate::tantivy_search::title_aliases_at_release_prefixes(
-            db,&extended_keys).map_err(index_error)?;
+            db,&extended_keys,content.as_deref()).map_err(index_error)?;
         let matching=found.into_iter().map(Aka::from)
             .filter(|row|title_in_original_release_fit(
                 &semantic_full_release,&semantic_release,max_title_words,row).is_some())
