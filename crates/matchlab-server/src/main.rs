@@ -31,6 +31,9 @@ mod learning_cache;
 mod ml_config;
 mod learned_regex;
 mod query_cache;
+#[global_allocator]
+static ALLOCATOR:mimalloc::MiMalloc=mimalloc::MiMalloc;
+
 use axum::{extract::{Query, State}, http::{StatusCode,header}, response::Redirect, routing::{get,post}, Json, Router};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 #[cfg(test)]
@@ -320,7 +323,8 @@ impl std::ops::Deref for PooledDb {
 }
 impl Drop for PooledDb {
     fn drop(&mut self){
-        if let (Some(conn),Some(file))=(self.conn.take(),self.file.take()){
+        if let (Some(conn),Some(file))=(self.conn.take(),self.file.take())
+            && conn.prepare_cached("COMMIT").and_then(|mut commit|commit.execute([])).is_ok(){
             let _=DB_POOL.try_with(|pool|*pool.borrow_mut()=Some((file,conn)));
         }
     }
@@ -333,7 +337,7 @@ fn open_db(path: &PathBuf) -> rusqlite::Result<PooledDb> {
             _=>None,
         })
     {
-        return Ok(PooledDb{conn:Some(conn),file:Some(file.clone())});
+        return begin_read(PooledDb{conn:Some(conn),file:Some(file.clone())});
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.create_scalar_function("reverse", 1, rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC | rusqlite::functions::FunctionFlags::SQLITE_UTF8, |ctx| {
@@ -345,7 +349,14 @@ fn open_db(path: &PathBuf) -> rusqlite::Result<PooledDb> {
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     // A file that changed while it was being opened is not reused.
     let file=file.filter(|before|db_file(path).as_ref()==Some(before));
-    Ok(PooledDb{conn:Some(conn),file})
+    begin_read(PooledDb{conn:Some(conn),file})
+}
+/// One read transaction per request. Outside a transaction SQLite locks and
+/// revalidates the file for every statement: over a hundred system calls per
+/// match request.
+fn begin_read(db:PooledDb)->rusqlite::Result<PooledDb>{
+    db.prepare_cached("BEGIN")?.execute([])?;
+    Ok(db)
 }
 const STATEMENT_CACHE_CAPACITY:usize=256;
 /// `query_row` through the connection's statement cache: same rows, same
@@ -10460,6 +10471,24 @@ mod tests {
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
 
+    /// A request sees one snapshot; the reused connection must not keep it.
+    #[test]
+    fn pooled_connection_starts_every_request_on_a_new_snapshot(){
+        let path=std::env::temp_dir().join(format!("matchlab-snapshot-{}.sqlite3",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let writer=Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE t(v);INSERT INTO t VALUES(1);").unwrap();
+        let count=|db:&Connection|db.query_row_cached("SELECT count(*) FROM t",[],|r|r.get::<_,i64>(0)).unwrap();
+        let first=open_db(&path).unwrap();
+        assert_eq!(count(&first),1);
+        writer.execute("INSERT INTO t VALUES(2)",[]).unwrap();
+        assert_eq!(count(&first),1);
+        drop(first);
+        assert!(DB_POOL.with(|pool|pool.borrow().is_some()));
+        assert_eq!(count(&open_db(&path).unwrap()),2);
+        drop(writer);
+        let _=std::fs::remove_file(&path);
+    }
     #[test]
     fn chinese_episode_41_uses_only_verified_absolute_anime_crosswalk(){
         // The 2024 live-action drama shares an English alias with the 2022

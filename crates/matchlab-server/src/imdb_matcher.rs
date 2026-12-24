@@ -311,7 +311,8 @@ fn title_fit(key:&str,words:&[String],release_words:&[String],row:&Aka,
     }
     let short=key.len().min(row.clean.len());
     let long=key.len().max(row.clean.len());
-    if short<4||short.saturating_mul(2)<long||long-short>16{return None;}
+    if short<4||short.saturating_mul(2)<long
+        ||long-short>crate::tantivy_search::MAX_EXTENSION{return None;}
     let unmatched_bp=((long-short) as u64*10_000/long as u64) as u32;
     // The parser can treat an immediately trailing number as technical
     // metadata even when it is part of an IMDb title: Televisionseries1.
@@ -373,6 +374,15 @@ fn semantic_release_content_words(release_title:&str)->Vec<String>{
         .take(32).take_while(|word|!release_metadata_boundary(word))
         .collect()
 }
+/// The compact key of a release's content words, or None when it can differ
+/// from the key of a title with the same words. Only ASCII words survive the
+/// two normalizations alike, and "and" is dropped at different boundaries
+/// ("D'And", "B–and–C").
+fn ascii_content_key(content:&[String])->Option<String>{
+    content.iter().all(|word|word.is_ascii() && !word.contains("and"))
+        .then(||content.concat())
+}
+
 /// Recover longer complete/partial IMDb titles beginning at the source
 /// title's first word, even when the parser stopped early.
 fn longer_release_title_prefixes(parsed_title:&str,release_title:&str)->Vec<String>{
@@ -782,10 +792,10 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         && discovered.iter().any(|row|
             row.clean==key && row.words()==semantic_content.as_slice()));
     if !exact_only && key.len()>=4{
-        discovered.extend(tantivy_aliases(db,&key,false)?);
-        if key.len()>=8{
-            discovered.extend(tantivy_aliases(db,&key,true)?);
-        }
+        // The filter below keeps only titles the release contains, so look
+        // those up instead of loading every title that extends the key.
+        discovered.extend(crate::tantivy_search::title_aliases_extending(db,&key,&release)
+            .map_err(index_error)?.into_iter().map(Aka::from));
         // The downstream TitleFit validator accepts only complete source
         // words. Query those edges directly rather than enumerating every
         // character-length substring in Tantivy's posting union.
@@ -813,8 +823,9 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     let mut extended_title_matches=HashSet::new();
     if !extended_keys.is_empty(){
         let max_title_words=semantic_content.len();
+        let content=ascii_content_key(&semantic_content);
         let found=crate::tantivy_search::title_aliases_at_release_prefixes(
-            db,&extended_keys).map_err(index_error)?;
+            db,&extended_keys,content.as_deref()).map_err(index_error)?;
         let matching=found.into_iter().map(Aka::from)
             .filter(|row|title_in_original_release_fit(
                 &semantic_full_release,&semantic_release,max_title_words,row).is_some())
@@ -3304,6 +3315,20 @@ mod shortlist_metadata_tests {
         }
     }
 
+    /// A title the word filter accepts must never be skipped by its key.
+    #[test]
+    fn content_key_keeps_every_title_with_the_same_words(){
+        for (release,title) in [("A B C","A B–and–C"),("A B and C","A B–and–C"),("Rock D'And X","Rock D'And X"),
+            ("Kǿbe Show","Kǿbe Show"),("Best™ Show","Best™ Show"),("Rock an'd Roll","Rock an'd Roll"),
+            ("Łódź Story","Łódź Story"),("Pokémon Ægir","Pokemon Ægir")]{
+            assert_eq!(semantic_words(release),semantic_words(title));
+            let key=clean_title(title);
+            assert!(ascii_content_key(&semantic_words(release)).is_none_or(|content|
+                crate::tantivy_search::may_share_content(key.as_bytes(),&content)),"{title}");
+        }
+        assert!(!crate::tantivy_search::may_share_content(b"dunelord",
+            &ascii_content_key(&semantic_words("Dune Part")).unwrap()));
+    }
     #[test]
     fn absent_ratings_table_preserves_zero_vote_fallback(){
         let db=Connection::open_in_memory().unwrap();

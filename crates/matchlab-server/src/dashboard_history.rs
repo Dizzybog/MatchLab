@@ -61,6 +61,9 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     }
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    // With WAL, NORMAL syncs at checkpoints instead of once per batch. Only a
+    // power loss can drop the newest events; the file never becomes corrupt.
+    db.pragma_update(None,"synchronous","NORMAL")?;
     Ok(db)
 }
 
