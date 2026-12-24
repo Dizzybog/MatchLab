@@ -804,6 +804,13 @@ fn title_aliases_exact_uncached(db:&Connection,key:&str)->Result<Vec<TitleAlias>
     if let Some(dir)=memory_dir{let _=std::fs::remove_dir_all(dir);}
     Ok(aliases)
 }
+/// Whether the title behind index key `term` can begin or continue `content`.
+/// Keys in other scripts and keys with "and" are normalized differently from
+/// the ranker's words, so they always stay.
+pub(crate) fn may_share_content(term:&[u8],content:&str)->bool{
+    !term.is_ascii() || term.starts_with(content.as_bytes())
+        || content.as_bytes().starts_with(term) || term.windows(3).any(|part|part==b"and")
+}
 
 /// Recover complete AND incomplete IMDb titles extending the original
 /// release's word-boundary prefix after parsing stopped early. Every supplied
@@ -820,8 +827,7 @@ fn title_aliases_at_release_prefixes_uncached(
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
     let hits=prefix_docs(&reader,search.forward,[shortest.as_str()],|term|
-        content.is_none_or(|content|!term.is_ascii()
-            || term.starts_with(content.as_bytes()) || content.as_bytes().starts_with(term)))?;
+        content.is_none_or(|content|may_share_content(term,content)))?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -859,7 +865,7 @@ fn title_aliases_at_release_suffixes_uncached(
 /// Unicode/word-boundary validation still runs on every request.
 ///
 /// `content` is the compact key of the release's whole title part. When given,
-/// ASCII titles that neither begin it nor continue it are skipped unread.
+/// titles that fail `may_share_content` are skipped unread.
 pub fn title_aliases_at_release_prefixes(
     db:&Connection,keys:&[String],content:Option<&str>,
 )->Result<Vec<TitleAlias>,String>{
@@ -1960,14 +1966,14 @@ mod persistence_tests {
         let db=Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,year INTEGER,
             category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);").unwrap();
-        let clean=["dune","dunepart","dunepartone","duneland","dunepartoneextendedcutforever",
+        let clean=["dune","dunepart","dunepartone","dunelord","dunepartoneextendedcutforever",
             "familytraditions","thefamilytraditions","ourfamilytraditions","familytraditions2",
             "аниме","анимефильм","familytraditionsfamilytraditions"];
         for (i,title) in clean.iter().enumerate(){
             db.execute("INSERT INTO titles VALUES(?1,?2,?2,2000,'movie','',1,0,'movie')",
                 rusqlite::params![format!("tt{i:07}"),title]).unwrap();
         }
-        for (key,release) in [("dune","dunepartone20211080p"),("dune","landofduneland"),
+        for (key,release) in [("dune","dunepartone20211080p"),("dune","ofdunelord"),
             ("familytraditions","watchthefamilytraditions2familytraditions"),
             ("аниме","смотрианимефильм"),("dune","other"),("familytraditions","familytraditions")]{
             let mut old=title_aliases(&db,key,false).unwrap();
