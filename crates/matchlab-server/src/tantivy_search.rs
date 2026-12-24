@@ -4,60 +4,64 @@ use crate::CachedQuery;
 use std::{collections::{HashMap,BTreeSet},fs::File,path::{Path,PathBuf},sync::{RwLock,OnceLock,atomic::{AtomicU64,Ordering}},time::{Duration,SystemTime,UNIX_EPOCH}};
 use crate::query_cache::QueryCache;
 use rusqlite::{Connection,OptionalExtension};
-use tantivy::{collector::DocSetCollector,doc,query::{AutomatonWeight,BooleanQuery,EnableScoring,Occur,Query,TermQuery,Weight},schema::{Schema,STORED,STRING,Value,IndexRecordOption},Index,IndexReader,ReloadPolicy,Term};
+use tantivy::{doc,postings::TermInfo,schema::{Field,Schema,STORED,STRING,Value,IndexRecordOption},DocAddress,DocId,Index,IndexReader,InvertedIndexReader,ReloadPolicy,Searcher,SegmentReader,Term};
 
-/// Documents containing any of the exact terms. `TermSetQuery` compiles the
-/// terms into an automaton whose doc set allocates and clears a bit set
-/// over every document of the segment for each query, about a sixth of a
-/// match request's CPU. The lookups here have tens of terms; a union of
-/// their posting lists returns the same documents without that bit set.
-fn term_union(terms:impl IntoIterator<Item=Term>)->BooleanQuery{
-    BooleanQuery::new(terms.into_iter().map(|term|(Occur::Should,
-        Box::new(TermQuery::new(term,IndexRecordOption::Basic)) as Box<dyn Query>))
-        .collect())
-}
-
-use std::sync::Arc;
-
-/// Exact byte-prefix automaton over the term dictionary. A compiled regex
-/// such as `escaped_title.*` is bounded to 1000 states, so long release
-/// titles failed with `RegexQueryError`; this walks the FST with constant
-/// state and selects exactly the same terms.
-#[derive(Debug)]
-struct PrefixAutomaton(Box<[u8]>);
-
-impl tantivy_fst::Automaton for PrefixAutomaton {
-    type State=Option<usize>;
-    fn start(&self)->Option<usize>{Some(0)}
-    fn is_match(&self,state:&Option<usize>)->bool{*state==Some(self.0.len())}
-    fn can_match(&self,state:&Option<usize>)->bool{state.is_some()}
-    fn will_always_match(&self,state:&Option<usize>)->bool{self.is_match(state)}
-    fn accept(&self,state:&Option<usize>,byte:u8)->Option<usize>{
-        match *state {
-            Some(matched) if matched==self.0.len()=>Some(matched),
-            Some(matched) if self.0[matched]==byte=>Some(matched+1),
-            _=>None,
+/// Documents containing any of the exact terms, in document order.
+///
+/// Reads the posting lists directly. Tantivy's own collectors return a hash
+/// set, whose random order made `Searcher::doc` decompress the same store
+/// block again and again; in document order each block is read once.
+fn term_docs(reader:&Searcher,terms:impl IntoIterator<Item=Term>)->Result<Vec<DocAddress>,String>{
+    collect_docs(reader,terms,|segment,term,docs|{
+        let index=segment.inverted_index(term.field()).map_err(|e|e.to_string())?;
+        if let Some(info)=index.get_term_info(term).map_err(|e|e.to_string())?{
+            add_postings(&index,&info,docs)?;
         }
-    }
+        Ok(())
+    })
 }
 
-/// Every term of `field` starting with `prefix`.
-#[derive(Clone,Debug)]
-struct PrefixQuery {
-    field:tantivy::schema::Field,
-    prefix:Arc<PrefixAutomaton>,
+/// Documents with a term of `field` starting with any of the prefixes, in
+/// document order. Walks only the matching slice of the term dictionary;
+/// Tantivy's automaton query also clears and scans a bit set over every
+/// document of the index.
+fn prefix_docs<'a>(reader:&Searcher,field:Field,prefixes:impl IntoIterator<Item=&'a str>)->Result<Vec<DocAddress>,String>{
+    collect_docs(reader,prefixes,|segment,prefix,docs|{
+        let index=segment.inverted_index(field).map_err(|e|e.to_string())?;
+        let mut terms=index.terms().range().ge(prefix).into_stream().map_err(|e|e.to_string())?;
+        while let Some((term,info))=terms.next(){
+            if !term.starts_with(prefix.as_bytes()){break;}
+            add_postings(&index,info,docs)?;
+        }
+        Ok(())
+    })
 }
 
-impl PrefixQuery {
-    fn new(field:tantivy::schema::Field,prefix:&str)->PrefixQuery{
-        PrefixQuery{field,prefix:Arc::new(PrefixAutomaton(prefix.as_bytes().into()))}
+fn collect_docs<K>(
+    reader:&Searcher,keys:impl IntoIterator<Item=K>,
+    add:impl Fn(&SegmentReader,&K,&mut Vec<DocId>)->Result<(),String>,
+)->Result<Vec<DocAddress>,String>{
+    let keys:Vec<K>=keys.into_iter().collect();
+    let mut hits=Vec::new();
+    // Published generations are immutable, so no document is ever deleted.
+    for (segment,ord) in reader.segment_readers().iter().zip(0..){
+        let mut docs=Vec::new();
+        for key in &keys{add(segment,key,&mut docs)?;}
+        docs.sort_unstable();
+        docs.dedup();
+        hits.extend(docs.into_iter().map(|doc|DocAddress::new(ord,doc)));
     }
+    Ok(hits)
 }
 
-impl Query for PrefixQuery {
-    fn weight(&self,_scoring:EnableScoring<'_>)->tantivy::Result<Box<dyn Weight>>{
-        Ok(Box::new(AutomatonWeight::<PrefixAutomaton>::new(self.field,Arc::clone(&self.prefix))))
+fn add_postings(index:&InvertedIndexReader,info:&TermInfo,docs:&mut Vec<DocId>)->Result<(),String>{
+    let mut postings=index.read_block_postings_from_terminfo(info,IndexRecordOption::Basic)
+        .map_err(|e|e.to_string())?;
+    while !postings.docs().is_empty(){
+        docs.extend_from_slice(postings.docs());
+        postings.advance();
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -542,23 +546,18 @@ pub fn lookup_aliases(
     let reader=search.reader.searcher();
     let hits=match kind{
         AliasLookupKind::ImdbId=>{
-            let q=TermQuery::new(Term::from_field_text(search.id,key),
-                IndexRecordOption::Basic);
-            reader.search(&q,&DocSetCollector)
+            term_docs(&reader,[Term::from_field_text(search.id,key)])
         },
         AliasLookupKind::AnidbId=>{
-            let q=TermQuery::new(Term::from_field_text(search.anime_id,key),
-                IndexRecordOption::Basic);
-            reader.search(&q,&DocSetCollector)
+            term_docs(&reader,[Term::from_field_text(search.anime_id,key)])
         },
         AliasLookupKind::ExactTitle=>{
-            let q=term_union([
+            term_docs(&reader,[
                 Term::from_field_text(search.forward,key),
                 Term::from_field_text(search.anime,key),
-            ]);
-            reader.search(&q,&DocSetCollector)
+            ])
         },
-    }.map_err(|e|e.to_string())?;
+    }?;
     let records=alias_records_from_hits(&search,&reader,hits)?;
     drop(reader);
     drop(search);
@@ -576,9 +575,8 @@ pub fn external_ids_by_imdb(
     if ids.is_empty(){return Ok(out);}
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=term_union(ids.iter().map(|id|
-        Term::from_field_text(search.id,id)));
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,ids.iter().map(|id|
+        Term::from_field_text(search.id,id)))?;
     for addr in hits{
         let d:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
         let get=|f|d.get_first(f).and_then(|v|v.as_str());
@@ -606,8 +604,7 @@ pub fn imdb_ids_for_external_id(
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
     let term=Term::from_field_text(search.external_key,&format!("{kind}:{value}"));
-    let query=TermQuery::new(term,IndexRecordOption::Basic);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,[term])?;
     let mut ids=BTreeSet::new();
     for addr in hits{
         let d:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -630,9 +627,8 @@ pub fn aliases_for_imdb_ids(
     if ids.is_empty(){return Ok(Vec::new());}
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=term_union(ids.iter()
-        .map(|id|Term::from_field_text(search.id,id)));
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,ids.iter()
+        .map(|id|Term::from_field_text(search.id,id)))?;
     let records=alias_records_from_hits(&search,&reader,hits)?;
     drop(reader);
     drop(search);
@@ -655,9 +651,7 @@ fn anidb_ids_exact_uncached(
     ));
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=TermQuery::new(
-        Term::from_field_text(search.anime,key),IndexRecordOption::Basic);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,[Term::from_field_text(search.anime,key)])?;
     let mut result=BTreeSet::new();
     for addr in hits{
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -728,8 +722,7 @@ fn anime_aliases_uncached(db:&Connection,key:&str,min_prefix:usize)->Result<Vec<
             Term::from_field_text(search.anime,&key[..len]),
             Term::from_field_text(search.anime,&key[key.len()-len..]),
         ]);
-    let query=term_union(terms);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,terms)?;
     let mut matches=Vec::with_capacity(hits.len());
     let mut seen=std::collections::HashSet::new();
     for addr in hits {
@@ -784,8 +777,7 @@ fn title_aliases_exact_uncached(db:&Connection,key:&str)->Result<Vec<TitleAlias>
     if key.is_empty(){return Ok(Vec::new());}
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=TermQuery::new(Term::from_field_text(search.forward,key),IndexRecordOption::Basic);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,[Term::from_field_text(search.forward,key)])?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -809,9 +801,8 @@ fn title_aliases_at_release_prefixes_uncached(
         return Ok(Vec::new());
     };
     let (search,memory_dir)=open_search(db)?;
-    let query=PrefixQuery::new(search.forward,shortest);
     let reader=search.reader.searcher();
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=prefix_docs(&reader,search.forward,[shortest.as_str()])?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -829,16 +820,10 @@ fn title_aliases_at_release_prefixes_uncached(
 fn title_aliases_at_release_suffixes_uncached(
     db:&Connection,keys:&[String],
 )->Result<Vec<TitleAlias>,String>{
-    if keys.is_empty(){return Ok(Vec::new());}
     let (search,memory_dir)=open_search(db)?;
-    let alternatives:Vec<(Occur,Box<dyn Query>)>=keys.iter()
-        .filter(|key|!key.is_empty())
-        .map(|key|(Occur::Should,Box::new(PrefixQuery::new(search.forward,key)) as Box<dyn Query>))
-        .collect();
-    if alternatives.is_empty(){return Ok(Vec::new());}
-    let query=BooleanQuery::new(alternatives);
     let reader=search.reader.searcher();
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=prefix_docs(&reader,search.forward,
+        keys.iter().map(String::as_str).filter(|key|!key.is_empty()))?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits{
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -895,8 +880,7 @@ fn title_aliases_inside_uncached(db:&Connection,key:&str)->Result<Vec<TitleAlias
             Term::from_field_text(search.forward,&key[..len]),
             Term::from_field_text(search.forward,&key[key.len()-len..]),
         ]);
-    let query=term_union(terms);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,terms)?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits{
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -926,9 +910,8 @@ fn title_aliases_inside_words_uncached(
     if keys.is_empty(){return Ok(Vec::new());}
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=term_union(keys.iter()
-        .map(|key|Term::from_field_text(search.forward,key)));
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,keys.iter()
+        .map(|key|Term::from_field_text(search.forward,key)))?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits{
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -986,9 +969,8 @@ fn title_aliases_uncached(db:&Connection,key:&str,suffix:bool)->Result<Vec<Title
     let (search,memory_dir)=open_search(db)?;
     let field=if suffix{search.backward}else{search.forward};
     let term=if suffix{key.chars().rev().collect::<String>()}else{key.to_string()};
-    let query=PrefixQuery::new(field,&term);
     let reader=search.reader.searcher();
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=prefix_docs(&reader,field,[term.as_str()])?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -1011,9 +993,8 @@ pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,Strin
     // A union of exact IMDb ID postings replaces one query per ID. This
     // includes every title alias for every ID, without an arbitrary TopDocs
     // cutoff or a new title ranking policy.
-    let query=term_union(ids.iter()
-        .map(|id|Term::from_field_text(search.id,id)));
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,ids.iter()
+        .map(|id|Term::from_field_text(search.id,id)))?;
     let mut aliases=Vec::with_capacity(hits.len());
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
@@ -1027,8 +1008,7 @@ pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,Strin
 fn has_duplicate_title_uncached(db:&Connection,key:&str)->Result<bool,String>{
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
-    let query=TermQuery::new(Term::from_field_text(search.forward,key),IndexRecordOption::Basic);
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    let hits=term_docs(&reader,[Term::from_field_text(search.forward,key)])?;
     let mut first:Option<String>=None;
     let mut duplicate=false;
     for addr in hits {
@@ -1061,16 +1041,14 @@ fn candidates_internal(db:&Connection,key:&str,_year:Option<i32>,suffix:bool,lim
     let (search,memory_dir)=open_search(db)?;
     let field=if anime_only{search.anime}else if suffix{search.backward}else{search.forward};
     let term=if suffix{key.chars().rev().collect::<String>()}else{key.to_string()};
-    // Anime aliases match the exact term; titles match every extension.
-    let query:Box<dyn Query>=if anime_only{
-        Box::new(TermQuery::new(Term::from_field_text(field,&term),IndexRecordOption::Basic))
-    }else{Box::new(PrefixQuery::new(field,&term))};
     let reader=search.reader.searcher();
     let mut ids=Vec::new();
     let mut seen=std::collections::HashSet::new();
     // Exhaustive candidate collection prevents arbitrary TopDocs truncation
     // from discarding a valid year or longer alias before IMDb ranking.
-    let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+    // Anime aliases match the exact term; titles match every extension.
+    let hits=if anime_only{term_docs(&reader,[Term::from_field_text(field,&term)])?}
+        else{prefix_docs(&reader,field,[term.as_str()])?};
     for addr in hits {
         let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
         if let Some(imdb)=doc.get_first(search.id).and_then(|v|v.as_str()){
@@ -1227,9 +1205,8 @@ pub fn duplicate_titles(
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
     for batch in keys.iter().collect::<Vec<_>>().chunks(128){
-        let query=term_union(batch.iter()
-            .map(|key|Term::from_field_text(search.forward,key)));
-        let hits=reader.search(&query,&DocSetCollector).map_err(|e|e.to_string())?;
+        let hits=term_docs(&reader,batch.iter()
+            .map(|key|Term::from_field_text(search.forward,key)))?;
         let mut first=HashMap::<String,String>::new();
         for addr in hits {
             let doc:tantivy::TantivyDocument=reader.doc(addr)
