@@ -110,6 +110,7 @@ const LOOKUP_CAP:usize=512;
 const LOOKUP_MAX_ALIASES:usize=256;
 static TITLE_LOOKUPS:OnceLock<QueryCache<Vec<TitleAlias>>>=OnceLock::new();
 static ANIME_LOOKUPS:OnceLock<QueryCache<Vec<AnimeAlias>>>=OnceLock::new();
+static ALIAS_LOOKUPS:OnceLock<QueryCache<Vec<AliasRecord>>>=OnceLock::new();
 static DUPLICATE_LOOKUPS:OnceLock<QueryCache<bool>>=OnceLock::new();
 static ANIME_ID_LOOKUPS:OnceLock<QueryCache<Vec<String>>>=OnceLock::new();
 static ANIDB_EXACT_LOOKUPS:OnceLock<QueryCache<BTreeSet<String>>>=OnceLock::new();
@@ -177,13 +178,16 @@ fn build(db:&Connection,dir:&std::path::Path)->Result<SearchIndex,String>{
             let has_ratings:i64=db.query_row_cached(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='imdb_ratings'",
                 [],|r|r.get(0)).map_err(|e|e.to_string())?;
+            // Aliases of one title are read together. Neighbouring documents share
+            // compressed blocks, so sorting reads fewer blocks and packs tighter.
             let mut stmt=db.prepare(if has_ratings>0 {
                 "SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
                 FROM titles WHERE year>0
-                   OR imdb_id IN (SELECT imdb_id FROM imdb_ratings WHERE num_votes>0)"
+                   OR imdb_id IN (SELECT imdb_id FROM imdb_ratings WHERE num_votes>0)
+                ORDER BY clean_title"
             }else{
                 "SELECT imdb_id,title,clean_title,year,category,region,original,ordering,type
-                FROM titles WHERE year>0"
+                FROM titles WHERE year>0 ORDER BY clean_title"
             }).map_err(|e|e.to_string())?;
             let rows=stmt.query_map([],|r|Ok((
                 r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
@@ -541,6 +545,18 @@ fn alias_records_from_hits(
 /// All identity lookups and exact normalized title lookups use Tantivy term
 /// postings. No SQLite title scans, prefix expansion, ranker, or TopDocs cap.
 pub fn lookup_aliases(
+    db:&Connection,kind:AliasLookupKind,key:&str,
+)->Result<Vec<AliasRecord>,String>{
+    // One match asks for the same exact title from up to a dozen places.
+    if matches!(kind,AliasLookupKind::ExactTitle)
+        && let Some(id)=lookup_cache_key(db,"alias_records",key){
+        return ALIAS_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
+            .get_or_compute(id,||lookup_aliases_uncached(db,kind,key),
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES);
+    }
+    lookup_aliases_uncached(db,kind,key)
+}
+fn lookup_aliases_uncached(
     db:&Connection,kind:AliasLookupKind,key:&str,
 )->Result<Vec<AliasRecord>,String>{
     let (search,memory_dir)=open_search(db)?;
@@ -1024,6 +1040,14 @@ fn title_aliases_uncached(db:&Connection,key:&str,suffix:bool)->Result<Vec<Title
 /// IMDb IDs. It does not scan the SQLite title catalog.
 pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     if ids.is_empty(){return Ok(Vec::new());}
+    if let Some(id)=lookup_cache_key(db,"titles_by_ids",&ids.join(",")){
+        return TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
+            .get_or_compute(id,||titles_by_ids_uncached(db,ids),
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES);
+    }
+    titles_by_ids_uncached(db,ids)
+}
+fn titles_by_ids_uncached(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     let (search,memory_dir)=open_search(db)?;
     let reader=search.reader.searcher();
     // A union of exact IMDb ID postings replaces one query per ID. This

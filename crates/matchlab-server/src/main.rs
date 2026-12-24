@@ -10471,6 +10471,24 @@ mod tests {
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
 
+    /// A request sees one snapshot; the reused connection must not keep it.
+    #[test]
+    fn pooled_connection_starts_every_request_on_a_new_snapshot(){
+        let path=std::env::temp_dir().join(format!("matchlab-snapshot-{}.sqlite3",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        let writer=Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE t(v);INSERT INTO t VALUES(1);").unwrap();
+        let count=|db:&Connection|db.query_row_cached("SELECT count(*) FROM t",[],|r|r.get::<_,i64>(0)).unwrap();
+        let first=open_db(&path).unwrap();
+        assert_eq!(count(&first),1);
+        writer.execute("INSERT INTO t VALUES(2)",[]).unwrap();
+        assert_eq!(count(&first),1);
+        drop(first);
+        assert!(DB_POOL.with(|pool|pool.borrow().is_some()));
+        assert_eq!(count(&open_db(&path).unwrap()),2);
+        drop(writer);
+        let _=std::fs::remove_file(&path);
+    }
     #[test]
     fn chinese_episode_41_uses_only_verified_absolute_anime_crosswalk(){
         // The 2024 live-action drama shares an English alias with the 2022
