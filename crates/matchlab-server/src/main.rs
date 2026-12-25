@@ -347,6 +347,9 @@ fn open_db(path: &PathBuf) -> rusqlite::Result<PooledDb> {
     // Pooled connections keep their compiled statements: a match request runs
     // well over the default 16 distinct static queries.
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    // With ANALYZE samples SQLite recompiles a cached statement whenever a bound
+    // value could change its plan: a fifth of a match request's CPU.
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,true)?;
     // A file that changed while it was being opened is not reused.
     let file=file.filter(|before|db_file(path).as_ref()==Some(before));
     begin_read(PooledDb{conn:Some(conn),file})
@@ -10487,6 +10490,22 @@ mod tests {
         assert!(DB_POOL.with(|pool|pool.borrow().is_some()));
         assert_eq!(count(&open_db(&path).unwrap()),2);
         drop(writer);
+        let _=std::fs::remove_file(&path);
+    }
+    #[test]
+    fn cached_statements_are_not_recompiled_for_new_values(){
+        let path=std::env::temp_dir().join(format!("matchlab-qpsg-{}.sqlite3",std::process::id()));
+        let _=std::fs::remove_file(&path);
+        Connection::open(&path).unwrap().execute_batch("CREATE TABLE t(a INTEGER,b INTEGER);
+            CREATE INDEX t_a ON t(a);CREATE INDEX t_b ON t(b);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+            INSERT INTO t SELECT i/100,i FROM n;ANALYZE;").unwrap();
+        let db=open_db(&path).unwrap();
+        let mut stmt=db.prepare_cached("SELECT count(*) FROM t WHERE a=?1 AND b<?2").unwrap();
+        for (a,b,want) in [(0,50,49),(4,50,0),(1,150,50),(2,9000,100)]{
+            assert_eq!(stmt.query_row([a,b],|row|row.get::<_,i64>(0)).unwrap(),want);
+        }
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::RePrepare),0);
         let _=std::fs::remove_file(&path);
     }
     #[test]
