@@ -31,6 +31,7 @@ mod learning_cache;
 mod ml_config;
 mod learned_regex;
 mod query_cache;
+mod search;
 #[global_allocator]
 static ALLOCATOR:mimalloc::MiMalloc=mimalloc::MiMalloc;
 
@@ -4998,6 +4999,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/health/live",get(liveness))
         .route("/match",get(get_match_request).post(match_request))
         .route("/alias",get(alias::get_alias).post(alias::post_alias))
+        .route("/search",get(search::get_search).post(search::post_search))
         .route("/episode/resolve",get(episode_conversion::get_resolve).post(episode_conversion::post_resolve))
         .route("/parse",get(get_parse_request).post(parse_request))
         .route("/debug/match",post(debug_request))

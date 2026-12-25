@@ -1042,6 +1042,50 @@ fn title_aliases_uncached(db:&Connection,key:&str,suffix:bool)->Result<Vec<Title
     Ok(aliases)
 }
 
+/// More documents than this mean a generic word ("Love"), not a franchise.
+const MAX_SEARCH_PREFIX_DOCS:usize=3_000;
+
+/// IMDb titles for a free-text search, each with the IMDb or AniDB alias that
+/// equals `key` or, with `prefix`, starts with it. The caller checks words.
+pub fn titles_for_search(
+    db:&Connection,key:&str,prefix:bool,
+)->Result<Vec<(TitleAlias,String)>,String>{
+    let (search,memory_dir)=open_search(db)?;
+    let reader=search.reader.searcher();
+    let find=|field|->Result<Vec<DocAddress>,String>{
+        if prefix{
+            let hits=prefix_docs(&reader,field,[key],|_|true)?;
+            if hits.len()<=MAX_SEARCH_PREFIX_DOCS{return Ok(hits);}
+        }
+        term_docs(&reader,[Term::from_field_text(field,key)])
+    };
+    let mut titles=Vec::new();
+    for addr in find(search.forward)?{
+        let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
+        if let Some(title)=read_title(&doc,&search){
+            let matched=title.title.clone();
+            titles.push((title,matched));
+        }
+    }
+    let mut anime=BTreeSet::new();
+    for addr in find(search.anime)?{
+        let doc:tantivy::TantivyDocument=reader.doc(addr).map_err(|e|e.to_string())?;
+        let get=|field|doc.get_first(field).and_then(|v|v.as_str()).map(str::to_owned);
+        if let (Some(id),Some(name))=(get(search.id),get(search.anime_title)){
+            anime.insert((id,name));
+        }
+    }
+    drop(reader);drop(search);
+    if let Some(dir)=memory_dir{let _=std::fs::remove_dir_all(dir);}
+    let ids:Vec<_>=anime.iter().map(|(id,_)|id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut main=HashMap::new();
+    for title in titles_by_ids(db,&ids)?{
+        main.entry(title.imdb_id.clone()).or_insert(title);
+    }
+    titles.extend(anime.into_iter().filter_map(|(id,name)|Some((main.get(&id)?.clone(),name))));
+    Ok(titles)
+}
+
 /// Indexed ID equality is reserved for resolving already-discovered anime
 /// IMDb IDs. It does not scan the SQLite title catalog.
 pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
