@@ -77,6 +77,38 @@ pub fn title_word_count(input:&str)->usize{
     count
 }
 
+/// A title as indexers can match it: lower-case words without accents or
+/// punctuation. Unlike the search key it keeps "and".
+pub fn search_text(input:&str)->String{
+    let words=ascii_fold(&join_apostrophes(input)).split(|c:char|!c.is_ascii_alphanumeric())
+        .filter(|word|!word.is_empty()).collect::<Vec<_>>().join(" ");
+    if words.is_empty(){native_search_text(input).unwrap_or_default()}else{words}
+}
+/// The words of a title in its own script, for an indexer: "進撃の巨人 attack on
+/// titan" -> "進撃の巨人". Case and accents stay, as not every tracker folds
+/// them. None when the title is in Latin letters.
+pub fn native_search_text(input:&str)->Option<String>{
+    if !input.chars().any(is_non_latin_letter){return None;}
+    let text:String=input.nfkc().collect();
+    Some(text.split(|c:char|!c.is_alphanumeric()&&!unicode_normalization::char::is_combining_mark(c))
+        .filter(|word|word.chars().any(is_non_latin_letter)
+            ||(!word.is_empty()&&word.chars().all(char::is_numeric)))
+        .collect::<Vec<_>>().join(" "))
+}
+/// Releases write "Handmaids" and "Youre", but "d Amelie": only an ending of
+/// one or two letters joins its word.
+fn join_apostrophes(input:&str)->String{
+    let quote=|c:char|matches!(c,'\''|'’'|'`');
+    let mut parts=input.split(quote);
+    let mut out=parts.next().unwrap_or_default().to_owned();
+    for part in parts{
+        let ending=part.chars().take_while(|c|c.is_alphanumeric()).count();
+        if !(1..=2).contains(&ending){out.push(' ');}
+        out.push_str(part);
+    }
+    out
+}
+
 /// Retain normalized word boundaries for ranking partial title matches.
 /// A joined character prefix alone would confuse "Dune" and "Duneland".
 /// Only the shortlist ranker uses this; Tantivy's compact keys stay unchanged.
@@ -222,6 +254,15 @@ fn push_cased(out:&mut String,latin:&str,upper:bool){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn native_search_text_keeps_the_words_of_the_script(){
+        let text=|title:&str|native_search_text(title).unwrap_or_default();
+        assert_eq!(text("進撃の巨人 attack on titan"),"進撃の巨人");
+        assert_eq!(text("Твоё имя: Часть 2"),"Твоё имя Часть 2");
+        assert_eq!(text("がっこうぐらし！"),"がっこうぐらし");
+        assert_eq!(text("Amélie"),"");
+    }
+
     #[test]
     fn greek_and_korean_titles_get_their_latin_spellings(){
         assert_eq!(latin_romanizations("Ο Θίασος"),vec!["O Thiasos"]);
