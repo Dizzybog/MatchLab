@@ -11,6 +11,7 @@ The API listens on port **8765**.
 | `GET/POST /match` | Match a release to IMDb and optional AniDB episodes |
 | `GET/POST /parse` | Extract release fields, including normalized ISO `date`, without matching |
 | `GET/POST /alias` | Look up alternate titles and related IDs |
+| `GET/POST /search` | Ranked title candidates for a free-text search |
 | `GET/POST /episode/resolve` | Convert verified IMDb and AniDB episode coordinates |
 | `POST /debug/match` | Inspect matching with the same strict checks as `/match` |
 | `POST /api/dashboard/diagnose` | Explore title-only matches without production API eligibility checks |
@@ -243,6 +244,39 @@ from the existing SQLite metadata; this does not re-download metadata.
 Defaults: 500 aliases/page, up to 2,000 using `limit` and `offset`.
 IDs are assembled across all hits, independently of `aliases` pagination.
 Input is at most 512 UTF-8 bytes, and conflicting selectors are rejected.
+
+### Title search: `GET /search`, `POST /search`
+
+Returns the works a person may mean by a free-text search, best first.
+`/match` answers only when one identity is certain; `/search` returns several.
+
+| Field | Description |
+| --- | --- |
+| `query` (or `q`) | Search text, at most 512 bytes |
+| `year` | Optional. Accepts one year of difference |
+| `type` | Optional, `movie` or `series` |
+| `limit` | 1–50, default 5 |
+
+```bash
+curl -G --data-urlencode 'query=Money Heist' http://127.0.0.1:8765/search
+```
+
+```json
+{"results":[
+  {"imdb_id":"tt6468322","title":"La casa de papel","year":2017,
+   "type":"tvSeries","matched_title":"Money Heist","exact":true}]}
+```
+
+- IMDb and AniDB titles in every language are searched with the same
+  normalization as `/match`. A missing leading "The" is accepted.
+- Titles equal to the query rank before titles that continue it (`Harry
+  Potter and the ...`), and IMDb votes order both groups. A much better known
+  longer title can rank above an obscure exact one.
+- A year at the end of the text is read as the release year and as part of
+  the title, so both `Dune 2021` and `Blade Runner 2049` work.
+- Without any hit, the text is parsed as a release name and searched again.
+- Typing errors and left-out words inside a title are not corrected. IMDb
+  episodes and AniDB works without an IMDb link are not returned.
 
 ### Automatic AniDB enrichment during `/match`
 
