@@ -293,7 +293,7 @@ curl 'http://127.0.0.1:8765/search/titles?imdb_id=tt2560140&season=4&episode=5'
 ```
 
 ```json
-{"imdb_id":"tt2560140","titles":["shingeki no kyojin","attack on titan"],
+{"imdb_id":"tt2560140","titles":["shingeki no kyojin","attack on titan","進撃の巨人"],
  "year":2013,"type":"series","season":4,"episode":5,
  "anime":[{"title":"shingeki no kyojin the final season","episode":5},
           {"title":"shingeki no kyojin","episode":64}]}
@@ -302,6 +302,10 @@ curl 'http://127.0.0.1:8765/search/titles?imdb_id=tt2560140&season=4&episode=5'
 - At most three titles, without punctuation and accents. Anime: AniDB's
   romanized main title, its official English title and IMDb's main title.
   Others: IMDb's main title and its original title in Latin letters.
+- One more title when the original is in another script (`七人の侍`, `Иди и смотри`),
+  with its accents. AniDB names its language. IMDb does not: it is the aka that
+  spells IMDb's Latin original title, or the one of a region that lists both.
+  None when IMDb has no separate original title.
 - A title that only adds words to a chosen one is left out.
 - `anime` holds the numbers fansub releases use: the episode of the AniDB work
   and the number counted from the first season.

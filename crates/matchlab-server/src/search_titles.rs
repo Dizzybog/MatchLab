@@ -1,13 +1,15 @@
 //! The titles worth searching an indexer for when only an id is known: GET or
 //! POST /search/titles. The reverse of /search.
 use crate::{AppState, CachedQuery, anidb_matcher, episode_crosswalk, metadata_import::valid_imdb_id, open_db,
-    tantivy_search, title_normalization::{is_non_latin_letter, search_text}};
+    tantivy_search, title_normalization::{clean_title, is_non_latin_letter, latin_romanizations,
+    native_search_text, search_text}};
 use axum::{extract::{Query, State}, http::StatusCode, Json};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+/// Not counting the original title in its own script.
 const MAX_TITLES:usize=3;
 
 #[derive(Debug,Deserialize,Default)]
@@ -56,7 +58,7 @@ fn validate(request:&TitlesRequest)->Result<Target,String>{
 
 /// Search engines match every word, so a title that adds words to a chosen
 /// one ("Demon Slayer: Kimetsu no Yaiba") finds nothing new.
-fn choose(candidates:impl IntoIterator<Item=String>)->Vec<String>{
+fn choose(candidates:impl IntoIterator<Item=String>,native:Option<String>)->Vec<String>{
     let mut chosen:Vec<String>=Vec::new();
     for title in candidates{
         let title=search_text(&title);
@@ -65,6 +67,7 @@ fn choose(candidates:impl IntoIterator<Item=String>)->Vec<String>{
         chosen.push(title);
         if chosen.len()==MAX_TITLES{break;}
     }
+    if let Some(native)=native.filter(|title|!chosen.contains(title)){chosen.push(native);}
     chosen
 }
 
@@ -74,6 +77,39 @@ fn anidb_titles(db:&Connection,id:&str)->rusqlite::Result<Vec<String>>{
         AND (title_type='main' OR (title_type='official' AND language='en'))
         ORDER BY title_type<>'main',title")?
         .query_map([id],|row|row.get(0))?.collect()
+}
+
+/// The title of an AniDB work in the script of its main title's language.
+fn anidb_native(db:&Connection,id:&str)->rusqlite::Result<Option<String>>{
+    let titles=db.prepare_cached("SELECT o.title FROM anidb_titles m JOIN anidb_titles o
+          ON o.anidb_id=m.anidb_id AND o.title_type='official'
+            AND o.language LIKE CASE m.language WHEN 'x-jat' THEN 'ja' WHEN 'x-kot' THEN 'ko'
+              WHEN 'x-zht' THEN 'zh%' WHEN 'x-tht' THEN 'th' ELSE m.language END
+        WHERE m.anidb_id=?1 AND m.title_type='main' ORDER BY o.language,o.title")?
+        .query_map([id],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(titles.iter().find_map(|title|native_search_text(title)))
+}
+
+/// IMDb gives original titles in Latin letters and does not say which aka is
+/// the original one in its own script. It is the one that spells the original
+/// title, or the one of a region that also lists that Latin spelling.
+fn imdb_native(rows:&[tantivy_search::TitleAlias])->Option<String>{
+    let own=|original:bool|rows.iter().find(|row|row.ordering==0&&row.region.is_none()&&row.original==original);
+    let original=own(true)?;
+    if let Some(native)=native_search_text(&original.title){return Some(native);}
+    // "Avatar" and "X2" are spelled like that in every script without being foreign.
+    let main=own(false).map(|row|search_text(&row.title)).unwrap_or_default();
+    let words=search_text(&original.title);
+    if words.split(' ').all(|word|main.split(' ').any(|other|other==word)){return None;}
+    let mut akas:Vec<_>=rows.iter().filter(|row|row.ordering>0).collect();
+    akas.sort_by_key(|row|row.ordering);
+    let spells=|title:&str|latin_romanizations(title).iter().any(|latin|clean_title(latin)==original.clean);
+    let native=|row:&&&tantivy_search::TitleAlias|row.title.chars().any(is_non_latin_letter);
+    akas.iter().filter(native).find(|row|spells(&row.title)).or_else(||
+        akas.iter().filter(|row|row.region.is_some()&&row.clean==original.clean)
+            .find_map(|latin|akas.iter().filter(native)
+                .find(|row|row.region==latin.region&&latin_romanizations(&row.title).is_empty()))
+    ).and_then(|row|native_search_text(&row.title))
 }
 
 /// The AniDB work an IMDb title starts with: its first mapped season.
@@ -131,7 +167,8 @@ fn for_imdb(db:&Connection,imdb:&str,season:Option<i64>,episode:Option<i64>,own:
     ->Result<SearchTitles,String>{
     let sql=|error:rusqlite::Error|error.to_string();
     // Ordering 0 holds IMDb's own primary and original title; the rest are akas.
-    let rows:Vec<_>=tantivy_search::titles_by_ids(db,&[imdb.to_owned()])?.into_iter()
+    let all=tantivy_search::titles_by_ids(db,&[imdb.to_owned()])?;
+    let rows:Vec<_>=all.iter()
         .filter(|row|row.ordering==0&&row.region.is_none()).collect();
     let title=|original:bool|rows.iter().find(|row|row.original==original).map(|row|row.title.clone());
     let work=first_work(db,imdb).map_err(sql)?;
@@ -140,6 +177,10 @@ fn for_imdb(db:&Connection,imdb:&str,season:Option<i64>,episode:Option<i64>,own:
         Some(id)=>anidb_titles(db,id).map_err(sql)?.into_iter().chain(title(false)).collect(),
         None=>title(false).into_iter()
             .chain(title(true).filter(|title|!title.chars().any(is_non_latin_letter))).collect(),
+    };
+    let native=match &work{
+        Some(id)=>anidb_native(db,id).map_err(sql)?,
+        None=>imdb_native(&all),
     };
     let mut anime=Vec::new();
     if let (Some(work),Some(season),Some(episode))=(&work,season,episode){
@@ -156,7 +197,7 @@ fn for_imdb(db:&Connection,imdb:&str,season:Option<i64>,episode:Option<i64>,own:
     }
     Ok(SearchTitles{
         imdb_id:Some(imdb.to_owned()),
-        titles:choose(candidates),
+        titles:choose(candidates,native),
         year:rows.first().map(|row|row.year).filter(|year|*year>0),
         kind:rows.first().map(|row|if row.category=="series"{"series"}else{"movie"}),
         season,episode,anime,
@@ -183,7 +224,7 @@ fn for_anidb(db:&Connection,anidb:&str,episode:Option<i64>)->Result<SearchTitles
     if let (Some(row),Some((id,own,season,episode)))=(&row,&place){
         return for_imdb(db,&row.imdb_id,Some(*season),Some(*episode),Some((id.clone(),*own)));
     }
-    let titles=choose(anidb_titles(db,anidb).map_err(sql)?);
+    let titles=choose(anidb_titles(db,anidb).map_err(sql)?,anidb_native(db,anidb).map_err(sql)?);
     Ok(SearchTitles{
         kind:(!titles.is_empty()).then_some(if movie{"movie"}else{"series"}),
         titles,
@@ -229,7 +270,6 @@ pub async fn post_titles(State(state):State<AppState>,Json(request):Json<TitlesR
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::title_normalization::clean_title;
 
     fn catalogue()->Connection{
         let db=Connection::open_in_memory().unwrap();
@@ -252,6 +292,7 @@ mod tests{
             INSERT INTO anidb_movies VALUES('50');").unwrap();
         for (id,title,kind,language) in [("10","Shingeki no Kyojin","main","x-jat"),
             ("10","Attack on Titan","official","en"),("10","L'Attaque des Titans","official","fr"),
+            ("10","進撃の巨人 attack on titan","official","ja"),("10","진격의 거인","official","ko"),
             ("14","Shingeki no Kyojin: The Final Season","main","x-jat"),
             ("50","Sen to Chihiro no Kamikakushi","main","x-jat"),("50","Spirited Away","official","en"),
             ("77","Orphan`s Work","main","x-jat"),
@@ -288,18 +329,49 @@ mod tests{
         let series=find("tt0000002");
         assert_eq!(series.titles,["money heist","la casa de papel"]);
         assert_eq!((series.year,series.kind),(Some(2017),Some("series")));
-        // Punctuation and accents are gone; other scripts are left out.
+        // Punctuation and accents are gone; an original title in
+        // another script is one title more.
         assert_eq!(find("tt0000003").titles,["the handmaids tale d amelie"]);
-        assert_eq!(find("tt0000004").titles,["watch out"]);
+        assert_eq!(find("tt0000004").titles,["watch out","Берегись"]);
         assert!(find("tt0000009").titles.is_empty());
         assert_eq!(find("tt0000005").kind,Some("movie"));
+    }
+
+    #[test]
+    fn finds_the_original_title_in_its_own_script(){
+        let db=catalogue();
+        for (id,title,region,original,ordering) in [
+            // Spelled like the original title.
+            ("tt0000011","Come and See","",0,0),("tt0000011","Idi i smotri","",1,0),
+            ("tt0000011","Иди и дивись","UA",0,3),("tt0000011","Иди и смотри","RU",0,4),
+            // Listed by the region that also has the Latin spelling.
+            ("tt0000012","Seven Samurai","",0,0),("tt0000012","Shichinin no samurai","",1,0),
+            ("tt0000012","七武士","CN",0,2),("tt0000012","Shichi-nin no samurai","JP",0,3),
+            ("tt0000012","七人の侍","JP",0,4),
+            // English titles, whatever other regions call them.
+            ("tt0000013","Avatar","",0,0),("tt0000013","Аватар","RU",0,2),
+            ("tt0000014","X2: X-Men United","",0,0),("tt0000014","X2","",1,0),
+            ("tt0000014","X2","JP",0,2),("tt0000014","X-MEN2 ミュータント","JP",0,3),
+            // Foreign, but without a sign of which aka is the original.
+            ("tt0000015","The Intouchables","",0,0),("tt0000015","Intouchables","",1,0),
+            ("tt0000015","最強のふたり","JP",0,2),
+        ]{
+            db.execute("INSERT INTO titles VALUES(?1,?2,?3,1985,'movie',?4,?5,?6,'movie')",
+                rusqlite::params![id,title,clean_title(title),region,original,ordering]).unwrap();
+        }
+        let last=|id:&str|for_imdb(&db,id,None,None,None).unwrap().titles.pop().unwrap();
+        assert_eq!(last("tt0000011"),"Иди и смотри");
+        assert_eq!(last("tt0000012"),"七人の侍");
+        assert_eq!(last("tt0000013"),"avatar");
+        assert_eq!(last("tt0000014"),"x2");
+        assert_eq!(last("tt0000015"),"intouchables");
     }
 
     #[test]
     fn anime_episodes_get_their_own_and_running_number(){
         let db=catalogue();
         let result=for_imdb(&db,"tt0000001",Some(4),Some(5),None).unwrap();
-        assert_eq!(result.titles,["shingeki no kyojin","attack on titan"]);
+        assert_eq!(result.titles,["shingeki no kyojin","attack on titan","進撃の巨人"]);
         assert_eq!(anime(&result),[("shingeki no kyojin the final season",5),("shingeki no kyojin",64)]);
         // The AniDB id of that part leads to the same search.
         let part=for_anidb(&db,"14",Some(5)).unwrap();
@@ -335,7 +407,7 @@ mod tests{
 
     #[test]
     fn a_longer_title_with_the_same_words_is_not_searched(){
-        let choose=|titles:&[&str]|choose(titles.iter().map(|title|title.to_string()));
+        let choose=|titles:&[&str]|choose(titles.iter().map(|title|title.to_string()),None);
         assert_eq!(choose(&["Kimetsu no Yaiba","Demon Slayer","Demon Slayer: Kimetsu no Yaiba"]),
             ["kimetsu no yaiba","demon slayer"]);
         assert_eq!(choose(&["A","B","C","D"]).len(),MAX_TITLES);
