@@ -77,6 +77,27 @@ pub fn title_word_count(input:&str)->usize{
     count
 }
 
+/// A title as indexers can match it: lower-case words without accents or
+/// punctuation. Unlike the search key it keeps "and".
+pub fn search_text(input:&str)->String{
+    let words=ascii_fold(&join_apostrophes(input)).split(|c:char|!c.is_ascii_alphanumeric())
+        .filter(|word|!word.is_empty()).collect::<Vec<_>>().join(" ");
+    if words.is_empty(){all_script_words(input).join(" ")}else{words}
+}
+/// Releases write "Handmaids" and "Youre", but "d Amelie": only an ending of
+/// one or two letters joins its word.
+fn join_apostrophes(input:&str)->String{
+    let quote=|c:char|matches!(c,'\''|'’'|'`');
+    let mut parts=input.split(quote);
+    let mut out=parts.next().unwrap_or_default().to_owned();
+    for part in parts{
+        let ending=part.chars().take_while(|c|c.is_alphanumeric()).count();
+        if !(1..=2).contains(&ending){out.push(' ');}
+        out.push_str(part);
+    }
+    out
+}
+
 /// Retain normalized word boundaries for ranking partial title matches.
 /// A joined character prefix alone would confuse "Dune" and "Duneland".
 /// Only the shortlist ranker uses this; Tantivy's compact keys stay unchanged.

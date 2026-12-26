@@ -169,7 +169,7 @@ fn split(link:&Link,m:&Mapping,index:&SplitIndex<'_>)->bool{
         .is_some_and(|other|other.iter().any(|(id,trakt)|
             *id!=link.anidb.as_str() && *trakt!=link.trakt))
 }
-fn explicit_pairs(map:&str)->Vec<(i64,i64)>{
+pub(crate) fn explicit_pairs(map:&str)->Vec<(i64,i64)>{
     let mut pairs=vec![];
     for part in map.trim_matches(';').split(';'){
         let Some((left,right))=part.trim().split_once('-')else{continue};

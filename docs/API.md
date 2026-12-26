@@ -12,6 +12,7 @@ The API listens on port **8765**.
 | `GET/POST /parse` | Extract release fields, including normalized ISO `date`, without matching |
 | `GET/POST /alias` | Look up alternate titles and related IDs |
 | `GET/POST /search` | Ranked title candidates for a free-text search |
+| `GET/POST /search/titles` | Titles and episode numbers to search an indexer for, from an IMDb or AniDB id |
 | `GET/POST /episode/resolve` | Convert verified IMDb and AniDB episode coordinates |
 | `POST /debug/match` | Inspect matching with the same strict checks as `/match` |
 | `POST /api/dashboard/diagnose` | Explore title-only matches without production API eligibility checks |
@@ -277,6 +278,38 @@ curl -G --data-urlencode 'query=Money Heist' http://127.0.0.1:8765/search
 - Without any hit, the text is parsed as a release name and searched again.
 - Typing errors and left-out words inside a title are not corrected. IMDb
   episodes and AniDB works without an IMDb link are not returned.
+
+### Titles for an id: `GET /search/titles`, `POST /search/titles`
+
+The reverse of `/search`: what to type into an indexer that only takes text.
+
+| Field | Description |
+| --- | --- |
+| `imdb_id` | IMDb id, optionally with `season`, or `season` and `episode` |
+| `anidb_id` | AniDB id, optionally with `episode` |
+
+```bash
+curl 'http://127.0.0.1:8765/search/titles?imdb_id=tt2560140&season=4&episode=5'
+```
+
+```json
+{"imdb_id":"tt2560140","titles":["shingeki no kyojin","attack on titan"],
+ "year":2013,"type":"series","season":4,"episode":5,
+ "anime":[{"title":"shingeki no kyojin the final season","episode":5},
+          {"title":"shingeki no kyojin","episode":64}]}
+```
+
+- At most three titles, without punctuation and accents. Anime: AniDB's
+  romanized main title, its official English title and IMDb's main title.
+  Others: IMDb's main title and its original title in Latin letters.
+- A title that only adds words to a chosen one is left out.
+- `anime` holds the numbers fansub releases use: the episode of the AniDB work
+  and the number counted from the first season.
+- Seasons and numbers come from Anime-Lists' TVDB seasons and IMDb's season
+  lengths. They are search terms, not verified like `/episode/resolve`.
+- An AniDB episode of a series gets that series' titles and season. Without a
+  season or a single IMDb link, the work's own titles are returned.
+- `titles` is empty when the id is unknown.
 
 ### Automatic AniDB enrichment during `/match`
 

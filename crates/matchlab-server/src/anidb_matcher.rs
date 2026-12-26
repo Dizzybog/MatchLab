@@ -165,7 +165,7 @@ pub fn match_season(
 
 /// The AniDB work is a movie by Anime-Lists. Metadata imported before
 /// movies were recorded has no anidb_movies table: then nothing is a movie.
-fn is_movie(db:&Connection,anidb_id:&str)->Result<bool,String>{
+pub(crate) fn is_movie(db:&Connection,anidb_id:&str)->Result<bool,String>{
     let found=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM anidb_movies WHERE anidb_id=?1)")
         .and_then(|mut stmt|stmt.query_row([anidb_id],|r|r.get::<_,bool>(0)));
     match found {
