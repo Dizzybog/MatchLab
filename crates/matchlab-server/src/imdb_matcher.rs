@@ -1265,7 +1265,8 @@ fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,require
     // (Hunter x Hunter 1999/2011, Fruits Basket 2001/2019) keep votes.
     let primary_hits:HashSet<String>=ranked_groups.iter()
         .filter(|(best_fit,_,aliases)|aliases.iter()
-            .any(|(row,fit)|fit==best_fit&&row.ordering==0))
+            // Reached through "Title (USA)", it still has the title as its own.
+            .any(|(row,fit)|row.ordering==0&&(fit==best_fit||country.is_some()&&row.clean==key)))
         .map(|(_,id,_)|id.clone()).collect();
     let anidb_primary=anidb_ids.iter().any(|id|primary_hits.contains(id));
     // IMDb also carries stray secondary aliases: The Sopranos has a US
@@ -1408,6 +1409,21 @@ fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,require
     // fits: a 36-vote episode never displaces the film it is named after.
     let extra=|hit:&Match|matches!(hit.media_type.as_str(),"short"|"tvShort"|"video"|"tvEpisode");
     output.sort_by(|a,b|(extra(&a.1),&a.0).cmp(&(extra(&b.1),&b.0)));
+    // No season fits: among works tied before votes, the one with the most
+    // seasons comes closest. It needs a tenth of the winner's votes, so an
+    // obscure namesake does not win.
+    if series&&!check_season&&let Some(((fit,first),_))=output.first(){
+        let key=(*fit,first.0,first.1,first.2);
+        let votes=-first.3;
+        let mut best=(0,-1);
+        for (index,((fit,rank),hit)) in output.iter().enumerate(){
+            if (*fit,rank.0,rank.1,rank.2)!=key||(-rank.3).saturating_mul(10)<votes{continue;}
+            let seasons:i64=db.query_row_cached("SELECT max_season FROM seasons WHERE imdb_id=?1",
+                [&hit.imdb_id],|row|row.get(0)).optional()?.unwrap_or(0);
+            if seasons>best.1{best=(index,seasons);}
+        }
+        output[..=best.0].rotate_right(1);
+    }
     Ok((output.into_iter().take(limit).map(|(_,m)|m).collect(),exact_only))
 }
 /// A uniquely named AniDB part can use coordinates local to that part.
@@ -2455,10 +2471,10 @@ mod tests{
             CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,tvdb_id TEXT,trakt_season INTEGER);
             CREATE TABLE episode_map(anidb_id TEXT,tvdb_season INTEGER);
             CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,title_type TEXT,language TEXT);
-            INSERT INTO seasons VALUES('ttus',8),('ttnew',14),('ttuk',10);
-            INSERT INTO imdb_ratings VALUES('ttus',49823),('ttnew',10667),('ttuk',6198);").unwrap();
+            INSERT INTO seasons VALUES('ttus',8),('ttnew',14),('ttuk',10),('ttobscure',15);
+            INSERT INTO imdb_ratings VALUES('ttus',49823),('ttnew',10667),('ttuk',6198),('ttobscure',25);").unwrap();
         for (id,year,edition) in [("ttus",1998,Some("Whose Line? US Version")),
-            ("ttnew",2013,Some("Whose Line? (USA)")),("ttuk",1988,None)]{
+            ("ttnew",2013,Some("Whose Line? (USA)")),("ttobscure",2009,Some("Whose Line? America")),("ttuk",1988,None)]{
             for (ordering,(title,region)) in [("Whose Line?",""),("Whose Line?","US"),("Whose Line?","GB")]
                 .into_iter().chain(edition.map(|title|(title,"SE"))).enumerate(){
                 db.execute("INSERT INTO titles VALUES(?1,?2,?3,?4,'series',?5,0,?6,'tvSeries')",
@@ -2476,10 +2492,11 @@ mod tests{
         }
         let any=|title:&str,year|search_any_season(&db,title,year,21,&format!("{title} (US) - S21E01"),20)
             .unwrap().first().map(|hit|hit.imdb_id.clone());
-        assert_eq!(any("Whose Line",None).as_deref(),Some("ttus"));
+        // Most seasons (14) before most votes (ttus, 8), but 25 votes are too few.
+        assert_eq!(any("Whose Line",None).as_deref(),Some("ttnew"));
         // Only complete titles, and an explicit year still counts.
         assert_eq!(any("Whose Line Extra",None),None);
-        assert_eq!(any("Whose Line",Some(2013)).as_deref(),Some("ttnew"));
+        assert_eq!(any("Whose Line",Some(1998)).as_deref(),Some("ttus"));
     }
 
     #[test]
