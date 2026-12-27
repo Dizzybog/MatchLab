@@ -715,6 +715,13 @@ pub fn search_validated(
     Ok(filtered)
 }
 
+/// The last resort when no title holds the season: complete titles only, as
+/// numbering can differ from IMDb's (TVDB counts a revival as later seasons).
+pub fn search_any_season(db:&Connection,title:&str,year:Option<i32>,required_season:i64,
+    release_title:&str,limit:usize)->rusqlite::Result<Vec<Match>>{
+    Ok(search_seasons(db,title,year,true,required_season,false,release_title,limit,false,true)?.0)
+}
+
 #[cfg(test)]
 fn search_inner(db:&Connection,title:&str,year:Option<i32>,series:bool,required_season:i64,
     release_title:&str,has_episode:bool,limit:usize,force_full:bool,
@@ -729,11 +736,18 @@ fn search_inner(db:&Connection,title:&str,year:Option<i32>,series:bool,required_
 fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,required_season:i64,
     release_title:&str,_has_episode:bool,limit:usize,force_full:bool,strict:bool,
 )->rusqlite::Result<(Vec<Match>,bool)>{
+    search_seasons(db,title,year,series,required_season,true,release_title,limit,force_full,strict)
+}
+fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,required_season:i64,
+    check_season:bool,release_title:&str,limit:usize,force_full:bool,strict:bool,
+)->rusqlite::Result<(Vec<Match>,bool)>{
     // The parser has already inherited season/episode/year across the
     // hierarchy. Only the lexical candidate discovery should operate on
     // the original component containing its chosen title, not on a joined
     // parent/child path that is not a real IMDb title.
     let release_title=release_component_for_title(release_title,title);
+    // Ranking still uses the season; only eligibility can be switched off.
+    let season_gate=if check_season{required_season}else{0};
     let key=clean_title(title);
     // A title key in another script must be found among the release's words in
     // that script; the release's ASCII key would hold only "1966bdrip1080p".
@@ -935,14 +949,14 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         rows.into_iter().filter(|row|year_eligible(true,year,row.year))
             .collect()
     }else{rows};
-    let eligible_rows=filter_eligible(db,rows,series,year,required_season)?;
+    let eligible_rows=filter_eligible(db,rows,series,year,season_gate)?;
     // An exact title can exist but be ineligible for the requested media
     // type/season. Avoid letting another alias with the same ASCII key
     // masquerade as a verified complete title; resume full discovery.
     if !strict && exact_only && !eligible_rows.iter().any(|row|
         row.clean==key && row.words()==semantic_content.as_slice()){
-        return search_inner_mode(db,title,year,series,required_season,
-            release_title,_has_episode,limit,true,false);
+        return search_seasons(db,title,year,series,required_season,check_season,
+            release_title,limit,true,false);
     }
     let mut rows=eligible_rows;
     let mut strict_anime_ids=HashSet::new();
@@ -963,7 +977,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             let anime_rows=filter_eligible(db,
                 aliases.into_iter().map(Aka::from)
                     .filter(|row|year_eligible(true,year,row.year)).collect(),
-                series,year,required_season)?;
+                series,year,season_gate)?;
             strict_anime_ids.extend(anime_rows.iter().map(|row|row.imdb_id.clone()));
             rows.extend(anime_rows);
         }
@@ -993,7 +1007,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
                 if !is_series(&row.media_type){continue;}
                 let yes=if let Some(&cached)=eligibility.get(&row.imdb_id){cached}
                     else {
-                        let value=eligible(db,&row,required_season)?;
+                        let value=eligible(db,&row,season_gate)?;
                         eligibility.insert(row.imdb_id.clone(),value);
                         value
                     };
@@ -1010,7 +1024,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
                 let aliases=crate::tantivy_search::titles_by_ids(db,&ids)
                     .map_err(index_error)?;
                 rows=filter(db,aliases.into_iter().map(Aka::from).collect(),
-                    &release,series,year,required_season)?;
+                    &release,series,year,season_gate)?;
             }
         }
     }
@@ -1019,7 +1033,7 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
     // can fill an otherwise empty strict result; broad mode is unchanged.
     let mut bilingual_title_matches=HashSet::new();
     if strict && rows.is_empty(){
-        let aliases=bilingual_exact_aliases(db,title,year,series,required_season)?;
+        let aliases=bilingual_exact_aliases(db,title,year,series,season_gate)?;
         for row in aliases{
             bilingual_title_matches.insert((row.imdb_id.clone(),row.title.clone()));
             rows.push(row);
@@ -1274,6 +1288,17 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
         }
         best
     }else{0};
+    // IMDb lists the US and UK editions of a show with the same title in both
+    // countries; an alias like "US Version" is what tells them apart.
+    let other_editions:HashSet<String>=match country{
+        Some(country) if series&&ranked_groups.len()>1=>{
+            let ids=ranked_groups.iter().map(|(_,id,_)|id.clone()).collect::<Vec<_>>();
+            crate::tantivy_search::titles_by_ids(db,&ids).map_err(index_error)?.into_iter()
+                .filter(|row|crate::country_aliases::names_other_edition(&row.title,title,country))
+                .map(|row|row.imdb_id).collect()
+        }
+        _=>HashSet::new(),
+    };
     let anidb_rank=|id:&str,votes:i64|{
         let primary=primary_hits.contains(id);
         let anidb=i32::from(anidb_primary&&!anidb_ids.contains(id)&&!primary);
@@ -1335,7 +1360,8 @@ fn search_inner_mode(db:&Connection,title:&str,year:Option<i32>,series:bool,requ
             .cmp(&(*fit_b,rank_without_id(b,year,duplicates.contains(&b.clean),country,anidb,votes,worldwide),
                 b.ordering,&b.title))
         ).unwrap();
-        let score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes,worldwide));
+        let mut score=(fit,rank(&best,year,duplicates.contains(&best.clean),country,anidb,votes,worldwide));
+        if other_editions.contains(&id){score.1.1=2;}
         work_votes.push(votes);
         output.push((score,Match{imdb_id:id,title:best.title.clone(),year:best.year,
             category:best.category,matched_title:best.title,anime_ids:ids,media_type:best.media_type}));
@@ -2416,6 +2442,44 @@ mod tests{
                 "Example.Norge.1080p",false,3).unwrap();
             assert_eq!(no[0].imdb_id,"ttno");
         }
+    }
+
+    #[test]
+    fn editions_of_a_show_follow_the_country_and_an_unlisted_season_is_kept(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            CREATE TABLE imdb_ratings(imdb_id TEXT PRIMARY KEY,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT,tvdb_id TEXT,trakt_season INTEGER);
+            CREATE TABLE episode_map(anidb_id TEXT,tvdb_season INTEGER);
+            CREATE TABLE anidb_titles(anidb_id TEXT,title TEXT,clean_title TEXT,title_type TEXT,language TEXT);
+            INSERT INTO seasons VALUES('ttus',8),('ttnew',14),('ttuk',10);
+            INSERT INTO imdb_ratings VALUES('ttus',49823),('ttnew',10667),('ttuk',6198);").unwrap();
+        for (id,year,edition) in [("ttus",1998,Some("Whose Line? US Version")),
+            ("ttnew",2013,Some("Whose Line? (USA)")),("ttuk",1988,None)]{
+            for (ordering,(title,region)) in [("Whose Line?",""),("Whose Line?","US"),("Whose Line?","GB")]
+                .into_iter().chain(edition.map(|title|(title,"SE"))).enumerate(){
+                db.execute("INSERT INTO titles VALUES(?1,?2,?3,?4,'series',?5,0,?6,'tvSeries')",
+                    params![id,title,clean_title(title),year,region,ordering as i64]).unwrap();
+            }
+        }
+        for strict in [true,false]{
+            let first=|season:i64,release:&str|search_inner_mode(&db,"Whose Line",None,true,season,
+                release,true,20,false,strict).unwrap().0.first().map(|hit|hit.imdb_id.clone());
+            assert_eq!(first(1,"Whose Line S01E01").as_deref(),Some("ttus"));
+            assert_eq!(first(1,"Whose Line (US) - S01E01").as_deref(),Some("ttus"));
+            assert_eq!(first(1,"Whose Line (UK) - S01E01").as_deref(),Some("ttuk"));
+            assert_eq!(first(1,"Whose.Line.UK.S01E01").as_deref(),Some("ttuk"));
+            assert_eq!(first(21,"Whose Line (US) - S21E01"),None);
+        }
+        let any=|title:&str,year|search_any_season(&db,title,year,21,&format!("{title} (US) - S21E01"),20)
+            .unwrap().first().map(|hit|hit.imdb_id.clone());
+        assert_eq!(any("Whose Line",None).as_deref(),Some("ttus"));
+        // Only complete titles, and an explicit year still counts.
+        assert_eq!(any("Whose Line Extra",None),None);
+        assert_eq!(any("Whose Line",Some(2013)).as_deref(),Some("ttnew"));
     }
 
     #[test]

@@ -3300,9 +3300,10 @@ fn diagnose_with_policy_mode(
     if let Some(mapped)=&verified_chinese_override {
         if !episodes.is_empty(){episodes[0]=mapped.episode;}
     }
-    let imdb: Vec<Candidate> = imdb.into_iter().map(|m|Candidate{
+    let to_candidates=|hits:Vec<imdb_matcher::Match>|hits.into_iter().map(|m|Candidate{
         imdb_id:m.imdb_id,title:m.title,year:m.year,media_type:m.media_type,
-        matched_title:m.matched_title,anime_ids:m.anime_ids,source:"imdb".into()}).collect();
+        matched_title:m.matched_title,anime_ids:m.anime_ids,source:"imdb".into()}).collect::<Vec<_>>();
+    let imdb=to_candidates(imdb);
     // Normal titles remain leaf-driven; an exact, verified AniDB alias from
     // the *nearest* anime subfolder may provide more specific part/season
     // context for the crosswalk resolver.
@@ -3389,6 +3390,16 @@ fn diagnose_with_policy_mode(
     // before it can publish an SID in strict mode.
     let anime=anime.filter(|a|strict_anime_imdb_year_eligible(
         &db,a,year,strict_match_mode()));
+    // Every title was rejected only because IMDb does not list the season.
+    // A season range still needs its last season: it has no end otherwise.
+    let imdb=match seasons.iter().copied().max(){
+        Some(season) if series&&season>0&&imdb.is_empty()&&anime.is_none()=>
+            to_candidates(filter_request_imdb_candidates(&db,
+                imdb_matcher::search_any_season(&db,title,year,season,&req.title,20)
+                    .map_err(|e|e.to_string())?,
+                gate)),
+        _=>imdb,
+    };
     let mut selected = if let Some(a) = &anime {
         let imdb_id = a["imdb_id"].as_str().unwrap_or_default();
         let season = a["season"].as_i64();

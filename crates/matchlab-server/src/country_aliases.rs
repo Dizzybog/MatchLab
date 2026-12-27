@@ -50,9 +50,9 @@ pub fn qualified(raw:&str)->Option<(&'static str,Vec<String>)>{
 /// a leading site banner ("www.Torrenting.com - The.Traitors.UK.S03E05")
 /// is not part of the country-qualified title.
 pub fn qualified_after_title(raw:&str,parsed_title:&str)->Option<(&'static str,Vec<String>)>{
-    let normalized=raw.replace(['.','_','-']," ");
+    let normalized=raw.replace(['.','_','-','(',')']," ");
     let mut words:Vec<_>=normalized.split_whitespace().collect();
-    let title_normalized=parsed_title.replace(['.','_','-',':']," ");
+    let title_normalized=parsed_title.replace(['.','_','-',':','(',')']," ");
     let title_words:Vec<_>=title_normalized.split_whitespace().collect();
     if !title_words.is_empty()
         && let Some(start)=words.windows(title_words.len()).position(|window|
@@ -79,12 +79,23 @@ pub fn qualified_after_title(raw:&str,parsed_title:&str)->Option<(&'static str,V
         let mut seen=HashSet::new();
         let mut out=Vec::new();
         for variant in std::iter::once(*code).chain(aliases.iter().copied()){
-            let key=clean_title(&format!("{prefix} {variant}"));
-            if !key.is_empty()&&seen.insert(key.clone()){out.push(key);}
+            // IMDb also writes "Whose Line Is It Anyway? US Version".
+            for suffix in [""," version"]{
+                let key=clean_title(&format!("{prefix} {variant}{suffix}"));
+                if !key.is_empty()&&seen.insert(key.clone()){out.push(key);}
+            }
         }
         return Some((*code,out));
     }
     None
+}
+/// The alias names the edition of another country: "Whose Line Is It Anyway?
+/// US Version" for a release of the UK one.
+pub fn names_other_edition(alias:&str,title:&str,country:&str)->bool{
+    let lower=alias.to_lowercase();
+    let alias=lower.strip_suffix(" version").unwrap_or(&lower);
+    qualified_after_title(alias,"").is_some_and(|(code,keys)|
+        code!=country&&keys.contains(&clean_title(&format!("{title} {code}"))))
 }
 #[cfg(test)]
 pub fn candidates(raw:&str)->Vec<String>{
@@ -95,6 +106,17 @@ mod tests{
     use super::*;
     #[test]fn country_edition(){let c=candidates("The Voice US S03E01 1080p");
         assert!(c.contains(&"thevoiceusa".to_string()));assert!(c.contains(&"thevoiceunitedstates".to_string()));}
+    #[test]fn country_in_parentheses(){
+        assert_eq!(qualified_after_title("The Office (UK) - S01E01 - Downsize","The Office").unwrap().0,"UK");
+    }
+    #[test]fn aliases_that_name_another_edition(){
+        let other=|alias|names_other_edition(alias,"Whose Line Is It Anyway","UK");
+        assert!(other("Whose Line Is It Anyway? US Version"));
+        assert!(other("Whose Line is it Anyway? (USA)"));
+        assert!(!other("Whose Line Is It Anyway? (UK)"));
+        assert!(!other("Whose Line Is It Anyway?"));
+        assert!(!other("Some Other Show US"));
+    }
     #[test]fn explicit_region_only_when_title_has_country_suffix(){
         assert_eq!(qualified("The Voice Norge S01E01").unwrap().0,"NO");
         assert_eq!(qualified("The Voice UK S01E01").unwrap().0,"UK");

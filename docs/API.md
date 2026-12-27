@@ -71,6 +71,10 @@ Example response (assuming the selected IMDb identity is `tt0460681`):
 
 If the title has a season but no episode and the imported `season_episodes` table cannot establish the season's final episode, MatchLab retains the season internally (`POST /debug/match/strict` → `selected.season`) and **does not invent an episode**. The legacy four-field `/match` SID contract cannot serialize a season without an episode: it returns the bare IMDb title ID. Clients such as StremThru can retain the known season from `/parse`. With neither coordinate, the same bare IMDb ID is returned; an independently verified AniDB identity can still return ASIDs with null SIDs if IMDb is unavailable.
 
+**Seasons IMDb does not list:** when every series with the title is rejected only because its season is too high, and AniDB has no match either, the season check is dropped. Only complete titles count, and the release's own numbers are returned: `Whose Line Is It Anyway! (US) - S21E01` gives `tt0163507:21:1`, although IMDb lists 8 seasons. A season range (`S01-S21`) still needs all its seasons.
+
+**Country editions:** a country in the title, also in parentheses (`(UK)`), ranks a series below its namesakes when IMDb names it as another country's edition (`US Version`). IMDb has no such name for some pairs (`House of Cards`), which then go by votes.
+
 For a season-labelled episode range, if the AniDB crosswalk is incomplete but imported IMDb season bounds independently confirm the entire range, MatchLab publishes both IMDb SID endpoints and leaves both ASIDs null. If the IMDb episode table also lacks the bounds, the season is retained in strict diagnostics and the public SID stays a bare title ID. No episode-zero placeholder is ever emitted.
 
 
