@@ -243,7 +243,9 @@ fn persist_batch_with_learning(db:&mut Connection,items:&[HistoryEvent],
                 i64::try_from(item.duration_ms).unwrap_or(i64::MAX),
                 details
             ],|r|r.get(0))?;
-            if train && item.status!="error"{
+            // TMDB's terms forbid machine learning with its data.
+            let from_tmdb=item.selected.as_ref().is_some_and(crate::tmdb::is_source);
+            if train && item.status!="error" && !from_tmdb{
                 // Key by the exact release title: identical pending requests
                 // coalesce to the newest observation before training. The
                 // request's increasing ID keeps the durable cursor correct.
@@ -610,6 +612,22 @@ mod tests {
         let jobs:i64=db.query_row("SELECT COUNT(*) FROM ml_training_queue",[],
             |r|r.get(0)).unwrap();
         assert_eq!(jobs,1200);
+        drop(db);
+        cleanup(&path);
+    }
+    #[test]
+    fn a_match_from_tmdb_is_shown_but_never_trained_on(){
+        let path=path();
+        initialize(&path).unwrap();
+        let mut db=connect(&path).unwrap();
+        let events=["imdb","tmdb_title","tmdb_airdate_1day"].map(|source|HistoryEvent{
+            path:path.clone(),title:source.into(),status:"matched".into(),
+            selected:Some(json!({"match_source":source})),details:json!({}),duration_ms:1});
+        persist_batch_with_learning(&mut db,&events,true).unwrap();
+        let titles=|table:&str|db.query_row(&format!("SELECT group_concat(title) FROM {table}"),[],
+            |r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(titles("requests"),"imdb,tmdb_title,tmdb_airdate_1day");
+        assert_eq!(titles("ml_training_queue"),"imdb");
         drop(db);
         cleanup(&path);
     }

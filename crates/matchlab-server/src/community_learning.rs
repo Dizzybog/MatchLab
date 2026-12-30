@@ -305,6 +305,7 @@ fn scan(db:&Connection,history:&Path,metadata:&Path,time:u64)->Result<(),String>
         for (id,title,status,details) in rows{
             if pending<(MAX_BATCH-2) as i64{
                 let details:Value=serde_json::from_str(&details).unwrap_or(Value::Null);
+                if crate::tmdb::is_source(&details["selected"]){after=id;continue;}
                 if let Some(candidate)=report(&title,&status,&details,metadata_db.as_ref()){
                     let key=candidate["fingerprint"].as_str().unwrap_or_default();
                     let exists=db.query_row(

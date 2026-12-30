@@ -1088,14 +1088,21 @@ pub fn titles_for_search(
 
 /// Indexed ID equality is reserved for resolving already-discovered anime
 /// IMDb IDs. It does not scan the SQLite title catalog.
+/// Works only TMDB knows are included on a connection with its table.
 pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
+    let mut found=imdb_titles_by_ids(db,ids)?;
+    for id in ids{
+        if !found.iter().any(|row|row.imdb_id==*id){found.extend(crate::tmdb::aliases_by_id(db,id));}
+    }
+    Ok(found)
+}
+fn imdb_titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     if ids.is_empty(){return Ok(Vec::new());}
     if let Some(id)=lookup_cache_key(db,"titles_by_ids",&ids.join(",")){
-        return TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
+        TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
             .get_or_compute(id,||titles_by_ids_uncached(db,ids),
-                |rows|rows.len()<=LOOKUP_MAX_ALIASES);
-    }
-    titles_by_ids_uncached(db,ids)
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES)
+    }else{titles_by_ids_uncached(db,ids)}
 }
 fn titles_by_ids_uncached(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     let (search,memory_dir)=open_search(db)?;
@@ -1198,11 +1205,33 @@ pub fn warmup(db:&Connection)->Result<(),String>{
 /// Exact-title, prefix and suffix queries remain exhaustive. Oversized
 /// candidate sets are deliberately not cached to keep memory bounded.
 pub fn title_aliases_exact(db:&Connection,key:&str)->Result<Vec<TitleAlias>,String>{
-    if let Some(id)=lookup_cache_key(db,"exact_title",key){
+    let mut found=if let Some(id)=lookup_cache_key(db,"exact_title",key){
         TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
             .get_or_compute(id,||title_aliases_exact_uncached(db,key),
-                |rows|rows.len()<=LOOKUP_MAX_ALIASES)
-    }else{title_aliases_exact_uncached(db,key)}
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES)?
+    }else{title_aliases_exact_uncached(db,key)?};
+    for mut row in crate::tmdb::aliases_by_title(db,key){
+        // A title TMDB adds to a work IMDb lists is one more translated title of
+        // it: IMDb's own type, year and main titles stay.
+        let listed=imdb_titles_by_ids(db,std::slice::from_ref(&row.imdb_id))?;
+        if listed.iter().any(|own|same_title(own,&row.title)){continue;}
+        if let Some(own)=listed.into_iter().next(){
+            row=TitleAlias{title:row.title,clean:row.clean,original:false,ordering:row.ordering.max(1),
+                region:None,..own};
+        }
+        found.push(row);
+    }
+    Ok(found)
+}
+fn same_title(row:&TitleAlias,title:&str)->bool{row.title.to_lowercase()==title.to_lowercase()}
+/// Whether this work was found by a title, or placed by seasons, only TMDB has.
+pub fn rests_on_tmdb(db:&Connection,imdb:&str,matched_title:&str)->Result<bool,String>{
+    let tmdb=crate::tmdb::aliases_by_id(db,imdb);
+    let Some(work)=tmdb.first()else{return Ok(false)};
+    let listed=imdb_titles_by_ids(db,&[imdb.to_owned()])?;
+    Ok(tmdb.iter().any(|row|same_title(row,matched_title))&&!listed.iter().any(|row|same_title(row,matched_title))
+        ||work.category=="series"&&db.query_row_cached("SELECT NOT EXISTS(SELECT 1 FROM main.seasons WHERE imdb_id=?1)",
+            [imdb],|row|row.get(0)).map_err(|e|e.to_string())?)
 }
 
 pub fn title_aliases(db:&Connection,key:&str,suffix:bool)->Result<Vec<TitleAlias>,String>{
