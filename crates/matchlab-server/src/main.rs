@@ -3722,7 +3722,7 @@ fn diagnose_with_policy_mode(
             ids.insert("anidb".into(),json!(mapped.anidb_id));
         }
     }
-    // Date-only releases use Cinemeta; explicit SxxExx coordinates take precedence.
+    // Date-only releases use TMDB and Cinemeta episode dates; explicit SxxExx coordinates take precedence.
     if airdate_only {
         if let (Some(date),Some(winner))=(dated.as_ref(),selected.as_mut()){
             if let Some(id)=winner["imdb_id"].as_str().map(str::to_owned){
@@ -3737,10 +3737,11 @@ fn diagnose_with_policy_mode(
                         // date so a +/-1 timezone adjustment is auditable.
                         winner["air_date"]=json!(actual_air_date);
                         winner["release_date"]=json!(date);
-                        winner["match_source"]=json!(if actual_air_date==*date {
-                            "cinemeta_airdate"
-                        }else{
-                            "cinemeta_airdate_1day"
+                        winner["match_source"]=json!(match (tmdb::enabled(),actual_air_date==*date) {
+                            (false,true)=>"cinemeta_airdate",
+                            (false,false)=>"cinemeta_airdate_1day",
+                            (true,true)=>"tmdb_airdate",
+                            (true,false)=>"tmdb_airdate_1day",
                         });
                     }
                     Ok(None)=>{},
@@ -4262,7 +4263,9 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // are unchanged. Bump this revision when altering title/year eligibility.
 const MATCHER_SEMANTIC_REVISION:&str="worldwide-rename-broad-v13";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
-    format!("{metadata}:matcher={MATCHER_SEMANTIC_REVISION}:strict={strict}")
+    // A kept result must not outlive the source of its episode date.
+    let tmdb=if tmdb::enabled(){":tmdb"}else{""};
+    format!("{metadata}:matcher={MATCHER_SEMANTIC_REVISION}:strict={strict}{tmdb}")
 }
 // Reuse the generation already checked by diagnose_logged, rather than
 // recomputing the filesystem/WAL SHA-256 to enter the same cache.
@@ -4850,7 +4853,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         "IMDb and AniDB title matching policy configured");
     tmdb::configure(env::var("MATCHLAB_TMDB_TOKEN").ok(),
         env::var("MATCHLAB_TMDB_RATE_LIMIT").ok().as_deref())?;
-    tracing::info!(enabled=tmdb::enabled(),"TMDB title search for releases without a match");
+    tracing::info!(enabled=tmdb::enabled(),"TMDB title search and episode dates");
     let db = env::var("MATCHLAB_DB").unwrap_or_else(|_|"/data/metadata.sqlite3".into());
     let host = env::var("MATCHLAB_HOST").unwrap_or_else(|_|"127.0.0.1:8766".into());
     // Bind the HTTP listener before potentially expensive startup indexing.
