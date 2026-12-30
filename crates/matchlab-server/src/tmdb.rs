@@ -3,10 +3,11 @@
 //! the ordinary matching rules still decide. The episode dates place a release
 //! that has a date and no episode.
 use crate::{airdate::now,imdb_matcher::{clean_title,strict_year_matches},metadata_import::valid_imdb_id,
-    query_cache::QueryCache,tantivy_search::TitleAlias,title_normalization::latin_romanizations};
+    tantivy_search::TitleAlias,title_normalization::latin_romanizations};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::Value;
-use std::{path::{Path,PathBuf},sync::{Mutex,OnceLock},time::{Duration,Instant}};
+use std::{collections::{HashSet,VecDeque},path::{Path,PathBuf},
+    sync::{Condvar,Mutex,OnceLock,mpsc::{SyncSender,sync_channel}},time::{Duration,Instant}};
 
 const BASE:&str="https://api.themoviedb.org/3";
 /// How long TMDB is left alone after a failure, so an outage or a rate limit
@@ -14,8 +15,12 @@ const BASE:&str="https://api.themoviedb.org/3";
 const PAUSE:Duration=Duration::from_secs(60);
 /// Requests a second for the whole server. TMDB allows about 40.
 const DEFAULT_RATE_LIMIT:u32=8;
-/// Works kept from one search: each costs a request for its IMDb ID and titles.
-const MAX_WORKS:usize=5;
+/// Searches in line. When it is full a title is asked the next time it is seen.
+const MAX_WAITING:usize=1000;
+/// Works in line that no match waits for; the ones beyond this are not read.
+const MAX_REST:usize=20_000;
+/// How long a match waits for its search. StremThru gives a match 10 seconds.
+const MAX_WAIT:Duration=Duration::from_secs(5);
 /// A search is not repeated, and a work's seasons count as current, this long.
 const FRESH_SECONDS:i64=7*24*3600;
 /// TMDB's terms allow storing its data for at most six months.
@@ -108,37 +113,97 @@ fn lookup(db:&Connection,column:&str,value:&str)->Vec<TitleAlias>{
 
 /// Whether the table has a work with this title, and if so whether every such
 /// work was read recently.
-pub fn known(metadata:&Path,title:&str,series:bool)->Option<bool>{
-    known_in(&open_table(metadata).ok()?,title,series).ok().flatten()
+pub fn known(metadata:&Path,title:&str)->Option<bool>{
+    known_in(&open_table(metadata).ok()?,title).ok().flatten()
 }
-fn known_in(db:&Connection,title:&str,series:bool)->rusqlite::Result<Option<bool>>{
+fn known_in(db:&Connection,title:&str)->rusqlite::Result<Option<bool>>{
     let oldest:Option<i64>=db.query_row("SELECT MIN(w.fetched_at) FROM titles t JOIN works w ON w.imdb_id=t.imdb_id
-        WHERE t.clean_title=?1 AND w.series=?2",params![clean_title(title),series],|row|row.get(0))?;
+        WHERE t.clean_title=?1",[clean_title(title)],|row|row.get(0))?;
     Ok(oldest.map(|at|now()-at<FRESH_SECONDS))
 }
-/// Searches TMDB for the title and stores the works it finds. False when it was
-/// asked in the last seven days, is unreachable or gave nothing to store.
-pub fn learn(metadata:&Path,title:&str,year:Option<i32>,series:bool)->bool{
-    // The files of one torrent ask at the same time: one of them does.
-    static ASKING:OnceLock<QueryCache<bool>>=OnceLock::new();
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
+pub struct Search{
+    pub title:String,
+    /// Only used for a film: a series' release often has the season's year.
+    pub year:Option<i32>,
+    /// `None` searches films and series.
+    pub series:Option<bool>,
+}
+impl Search{
+    fn key(&self)->String{format!("{:?}:{:?}:{}",self.series,self.year,self.title.to_lowercase())}
+}
+/// Searches waiting for a worker or being answered, and the signal that one ended.
+static OPEN:(Mutex<Option<HashSet<Search>>>,Condvar)=(Mutex::new(None),Condvar::new());
+
+/// Searches TMDB in the background and stores the works it finds. Waits at most
+/// `MAX_WAIT`; a longer search still ends in the table for the next time. False
+/// when the title was asked in the last seven days or the wait was too short.
+pub fn learn(metadata:&Path,search:Search)->bool{
+    static QUEUE:OnceLock<SyncSender<(PathBuf,Search)>>=OnceLock::new();
     let Some(token)=TOKEN.get()else{return false};
-    let year=year.filter(|_|!series);
-    let query=format!("{series}:{year:?}:{}",title.to_lowercase());
-    ASKING.get_or_init(||QueryCache::new(1_000,Duration::from_secs(60)))
-        .get_or_compute(query.clone(),||{
-            let mut db=open_table(metadata).map_err(|e|e.to_string())?;
-            if asked(&db,&query).map_err(|e|e.to_string())?{return Ok(false);}
-            let works=unless_paused(||find(title,year,series,|path,query|get(token,path,query)))?;
-            store(&mut db,&query,&works).inspect_err(|error|
-                tracing::warn!(%error,"could not store TMDB titles")).map_err(|e|e.to_string())?;
-            Ok(!works.is_empty())
-        },|_|true).unwrap_or(false)
+    if open_table(metadata).and_then(|db|asked(&db,&search.key())).unwrap_or(true){return false;}
+    let queue=QUEUE.get_or_init(||{
+        let (sender,receiver)=sync_channel::<(PathBuf,Search)>(MAX_WAITING);
+        // shortcut: one worker, so searches end one by one; add workers if TMDB
+        // answers too slowly to use up a high rate limit.
+        std::thread::spawn(move||{
+            let mut rest=VecDeque::<(PathBuf,Found)>::new();
+            while let Some(job)=receiver.try_recv().ok().map(Ok).or_else(||rest.pop_front().map(Err))
+                .or_else(||receiver.recv().ok().map(Ok)){
+                // A panic must not leave the search open, nor end the worker.
+                let done=std::panic::catch_unwind(||match &job{
+                    Ok((metadata,search))=>answer(token,metadata,search),
+                    Err((metadata,result))=>read(token,metadata,None,std::slice::from_ref(result)).map(|()|Vec::new()),
+                });
+                match done{
+                    Ok(Err(error))=>tracing::debug!(%error,"TMDB works not stored"),
+                    Ok(Ok(others))=>if let Ok((metadata,_))=&job{
+                        rest.extend(others.into_iter().map(|result|(metadata.clone(),result)));
+                        rest.truncate(MAX_REST);
+                    },
+                    Err(_)=>{}
+                }
+                if let Ok((_,search))=&job{close(search);}
+            }
+        });
+        sender
+    });
+    let mut open=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner());
+    // The files of one torrent ask for the same title: one search answers them all.
+    if open.get_or_insert_default().insert(search.clone())
+        &&queue.try_send((metadata.to_owned(),search.clone())).is_err(){
+        open.get_or_insert_default().remove(&search);
+        return false;
+    }
+    let (_open,wait)=OPEN.1.wait_timeout_while(open,MAX_WAIT,
+        |open|open.as_ref().is_some_and(|open|open.contains(&search))).unwrap_or_else(|poison|poison.into_inner());
+    !wait.timed_out()
+}
+fn close(search:&Search){
+    if let Some(open)=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner()).as_mut(){open.remove(search);}
+    OPEN.1.notify_all();
+}
+/// Stores the works that visibly have this title and returns the others, to be
+/// read when nobody waits. Without such a work any of them may have the title as
+/// a translation, so all are read now.
+fn answer(token:&str,metadata:&Path,search:&Search)->Result<Vec<Found>,String>{
+    let found=unless_paused(||find(search,|path,query|get(token,path,query)))?;
+    let (mut now,mut later):(Vec<_>,Vec<_>)=found.into_iter().partition(|result|result.same_title);
+    if now.is_empty(){std::mem::swap(&mut now,&mut later);}
+    read(token,metadata,Some(search),&now)?;
+    Ok(later)
+}
+fn read(token:&str,metadata:&Path,search:Option<&Search>,results:&[Found])->Result<(),String>{
+    let works=unless_paused(||results.iter()
+        .filter_map(|result|work(result,|path,query|get(token,path,query)).transpose()).collect::<Result<Vec<_>,_>>())?;
+    open_table(metadata).and_then(|mut db|store(&mut db,search.map(Search::key).as_deref(),&works))
+        .map_err(|e|e.to_string())
 }
 fn asked(db:&Connection,query:&str)->rusqlite::Result<bool>{
     Ok(db.query_row("SELECT 1 FROM searches WHERE query=?1 AND asked_at>?2",
         params![query,now()-FRESH_SECONDS],|_|Ok(())).optional()?.is_some())
 }
-fn store(db:&mut Connection,query:&str,works:&[Work])->rusqlite::Result<()>{
+fn store(db:&mut Connection,query:Option<&str>,works:&[Work])->rusqlite::Result<()>{
     let (tx,now)=(db.transaction()?,now());
     for work in works{
         for table in ["titles","seasons"]{
@@ -161,7 +226,7 @@ fn store(db:&mut Connection,query:&str,works:&[Work])->rusqlite::Result<()>{
             tx.execute("INSERT OR IGNORE INTO seasons VALUES(?1,?2,?3)",params![work.imdb_id,season,episodes])?;
         }
     }
-    tx.execute("INSERT OR REPLACE INTO searches VALUES(?1,?2)",params![query,now])?;
+    if let Some(query)=query{tx.execute("INSERT OR REPLACE INTO searches VALUES(?1,?2)",params![query,now])?;}
     tx.execute("DELETE FROM searches WHERE asked_at<=?1",[now-FRESH_SECONDS])?;
     tx.execute("DELETE FROM works WHERE fetched_at<=?1",[now-KEEP_SECONDS])?;
     for table in ["titles","seasons"]{
@@ -241,6 +306,8 @@ fn episodes(imdb:&str,get:impl Fn(&str,&[(&str,&str)])->Result<Value,String>)
     Ok(dated)
 }
 
+#[derive(Debug)]
+struct Found{series:bool,id:i64,same_title:bool}
 #[derive(Debug,PartialEq)]
 struct Work{
     imdb_id:String,series:bool,year:i32,
@@ -249,42 +316,46 @@ struct Work{
     /// Regular seasons with their number of episodes.
     seasons:Vec<(i64,i64)>,
 }
-fn find(title:&str,year:Option<i32>,series:bool,
-    get:impl Fn(&str,&[(&str,&str)])->Result<Value,String>,
-)->Result<Vec<Work>,String>{
-    let key=clean_title(title);
+fn find(search:&Search,get:impl Fn(&str,&[(&str,&str)])->Result<Value,String>)->Result<Vec<Found>,String>{
+    let key=clean_title(&search.title);
     if !key.chars().any(char::is_alphabetic){return Ok(Vec::new());}
-    let (kind,name,original,date)=if series{("tv","name","original_name","first_air_date")}
-        else{("movie","title","original_title","release_date")};
-    let year_of=|work:&Value|work[date].as_str().and_then(|date|date.get(..4))
-        .and_then(|year|year.parse::<i32>().ok()).unwrap_or(0);
-    let year_text=year.map(|year|year.to_string());
-    let mut query=vec![("query",title)];
+    let year_text=search.year.filter(|_|search.series==Some(false)).map(|year|year.to_string());
+    let mut query=vec![("query",search.title.as_str())];
     if let Some(year)=&year_text{query.push(("year",year));}
+    let kind=match search.series{Some(true)=>"tv",Some(false)=>"movie",None=>"multi"};
+    // shortcut: only TMDB's first page, its 20 best results; read more pages if works are missed.
     let found=get(&format!("search/{kind}"),&query)?;
-    // TMDB also lists a film under the years of its later releases.
-    let mut results=found["results"].as_array().into_iter().flatten()
-        .filter(|work|year.is_none_or(|year|strict_year_matches(year,year_of(work)))).collect::<Vec<_>>();
-    // Works that visibly have this title first; the rest may have it as a translation.
-    results.sort_by_key(|work|![name,original].iter().any(|field|
-        work[*field].as_str().is_some_and(|title|clean_title(title)==key)));
-    let mut works=Vec::new();
-    for id in results.iter().take(MAX_WORKS).filter_map(|work|work["id"].as_i64()){
-        let work=get(&format!("{kind}/{id}"),
-            &[("append_to_response","external_ids,alternative_titles,translations")])?;
-        let Some(imdb_id)=work["external_ids"]["imdb_id"].as_str().filter(|id|valid_imdb_id(id))else{continue};
-        let text=|value:&Value|value.as_str().unwrap_or_default().to_owned();
-        let mut titles=vec![(text(&work[name]),false),(text(&work[original]),true)];
-        titles.extend(work["alternative_titles"][if series{"results"}else{"titles"}].as_array()
-            .into_iter().flatten().map(|entry|(text(&entry["title"]),false)));
-        titles.extend(work["translations"]["translations"].as_array()
-            .into_iter().flatten().map(|entry|(text(&entry["data"][name]),false)));
-        let seasons=work["seasons"].as_array().into_iter().flatten().filter_map(|season|
-            Some((season["season_number"].as_i64()?,season["episode_count"].as_i64()?)))
-            .filter(|(season,episodes)|*season>0&&*episodes>0).collect();
-        works.push(Work{imdb_id:imdb_id.to_owned(),series,year:year_of(&work),titles,seasons});
-    }
-    Ok(works)
+    Ok(found["results"].as_array().into_iter().flatten().filter_map(|result|{
+        let series=match result["media_type"].as_str().unwrap_or(kind){"tv"=>true,"movie"=>false,_=>return None};
+        // TMDB also lists a film under the years of its later releases. A film of
+        // another year cannot match, so it is not worth a request.
+        if !series&&search.year.is_some_and(|year|!strict_year_matches(year,year_of(result))){return None;}
+        let same_title=["name","original_name","title","original_title"].iter()
+            .any(|field|result[*field].as_str().is_some_and(|title|clean_title(title)==key));
+        Some(Found{series,id:result["id"].as_i64()?,same_title})
+    }).collect())
+}
+fn year_of(work:&Value)->i32{
+    ["release_date","first_air_date"].iter()
+        .find_map(|date|work[*date].as_str()?.get(..4)?.parse().ok()).unwrap_or(0)
+}
+/// The work with all its titles, or `None` when TMDB has no IMDb ID for it.
+fn work(result:&Found,get:impl Fn(&str,&[(&str,&str)])->Result<Value,String>)->Result<Option<Work>,String>{
+    let series=result.series;
+    let (kind,name,original)=if series{("tv","name","original_name")}else{("movie","title","original_title")};
+    let work=get(&format!("{kind}/{}",result.id),
+        &[("append_to_response","external_ids,alternative_titles,translations")])?;
+    let Some(imdb_id)=work["external_ids"]["imdb_id"].as_str().filter(|id|valid_imdb_id(id))else{return Ok(None)};
+    let text=|value:&Value|value.as_str().unwrap_or_default().to_owned();
+    let mut titles=vec![(text(&work[name]),false),(text(&work[original]),true)];
+    titles.extend(work["alternative_titles"][if series{"results"}else{"titles"}].as_array()
+        .into_iter().flatten().map(|entry|(text(&entry["title"]),false)));
+    titles.extend(work["translations"]["translations"].as_array()
+        .into_iter().flatten().map(|entry|(text(&entry["data"][name]),false)));
+    let seasons=work["seasons"].as_array().into_iter().flatten().filter_map(|season|
+        Some((season["season_number"].as_i64()?,season["episode_count"].as_i64()?)))
+        .filter(|(season,episodes)|*season>0&&*episodes>0).collect();
+    Ok(Some(Work{imdb_id:imdb_id.to_owned(),series,year:year_of(&work),titles,seasons}))
 }
 
 #[cfg(test)]
@@ -293,9 +364,9 @@ mod tests{
     use serde_json::json;
     use std::cell::RefCell;
 
-    fn search(title:&str,year:Option<i32>,series:bool)->(Vec<Work>,Vec<String>){
+    fn search(title:&str,year:Option<i32>,series:Option<bool>)->(Vec<Work>,Vec<String>){
         let asked=RefCell::new(Vec::new());
-        let works=find(title,year,series,|path,query|{
+        let get=|path:&str,query:&[(&str,&str)]|{
             asked.borrow_mut().push(path.to_owned());
             Ok(match path{
                 "search/movie"=>{
@@ -304,8 +375,9 @@ mod tests{
                         {"id":2,"title":"Noah","original_title":"Noah","release_date":"1998-10-11"},
                         {"id":1,"title":"Noah","original_title":"Noah","release_date":"2014-03-20"}]})
                 }
-                "search/tv"=>json!({"results":[{"id":6,"name":"Other"},{"id":7,"name":"Other"},{"id":8},
-                    {"id":9},{"id":10},{"id":5,"name":"Money Heist","original_name":"La casa de papel"}]}),
+                "search/tv"=>json!({"results":(5..=24).map(|id|json!({"id":id})).collect::<Vec<_>>()}),
+                "search/multi"=>json!({"results":[{"id":1,"media_type":"movie","release_date":"2014-03-20"},
+                    {"id":3,"media_type":"person"},{"id":5,"media_type":"tv","first_air_date":"2017-05-02"}]}),
                 "movie/1"=>json!({"title":"Noah","release_date":"2014-03-20",
                     "external_ids":{"imdb_id":"tt1959490"}}),
                 "tv/5"=>json!({"name":"Money Heist","original_name":"La casa de papel","first_air_date":"2017-05-02",
@@ -316,20 +388,27 @@ mod tests{
                         {"season_number":2,"episode_count":9},{"season_number":3,"episode_count":0}]}),
                 _=>json!({"external_ids":{"imdb_id":null}}),
             })
-        }).unwrap();
+        };
+        let found=find(&Search{title:title.into(),year,series},get).unwrap();
+        // Only a title that the search result shows is known to be the same.
+        assert!(found.iter().all(|result|result.same_title==(result.id==1&&title=="Noah"&&series.is_some())));
+        let works=found.iter().filter_map(|result|work(result,get).unwrap()).collect();
         (works,asked.into_inner())
     }
 
     #[test]
-    fn a_search_reads_five_works_and_only_films_of_the_right_year(){
-        let (films,asked)=search("Noah",Some(2014),false);
+    fn a_search_reads_every_work_but_no_film_of_another_year(){
+        let (films,asked)=search("Noah",Some(2014),Some(false));
         assert_eq!((films.len(),films[0].imdb_id.as_str(),films[0].year),(1,"tt1959490",2014));
         assert_eq!(asked,["search/movie","movie/1"]);
-        // The sixth result has the title, so it is read first; the rest have no IMDb ID.
-        let (series,asked)=search("La Casa de Papel",None,true);
-        assert_eq!((series.len(),asked.len(),asked[1].as_str()),(1,6,"tv/5"));
+        let (series,asked)=search("La Casa de Papel",None,Some(true));
+        assert_eq!((series.len(),asked.len()),(1,21),"only one has an IMDb ID");
         assert_eq!(series[0].seasons,[(1,13),(2,9)]);
-        assert!(search("1923",None,true).1.is_empty(),"only a number is not a title");
+        // Neither a film nor a series by name: both, but no people.
+        let (both,asked)=search("Noah",None,None);
+        assert_eq!(both.iter().map(|work|work.series).collect::<Vec<_>>(),[false,true]);
+        assert_eq!(asked,["search/multi","movie/1","tv/5"]);
+        assert!(search("1923",None,Some(true)).1.is_empty(),"only a number is not a title");
     }
 
     #[test]
@@ -337,27 +416,26 @@ mod tests{
         let folder=std::env::temp_dir().join(format!("matchlab-tmdb-table-{}",std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut db=open_table(&folder.join("metadata.sqlite3")).unwrap();
-        let mut works=search("La Casa de Papel",None,true).0;
-        store(&mut db,"q",&works).unwrap();
+        let mut works=search("La Casa de Papel",None,Some(true)).0;
+        store(&mut db,Some("q"),&works).unwrap();
         for title in ["Money Heist","la.casa.de.papel","Haus des Geldes","Бумажный дом","Bumazhnyy dom"]{
-            assert_eq!(known_in(&db,title,true).unwrap(),Some(true),"{title}");
+            assert_eq!(known_in(&db,title).unwrap(),Some(true),"{title}");
         }
-        assert_eq!(known_in(&db,"Money Heist",false).unwrap(),None,"a series is not a film");
-        assert_eq!(known_in(&db,"Money",true).unwrap(),None);
+        assert_eq!(known_in(&db,"Money").unwrap(),None);
         assert!(asked(&db,"q").unwrap()&&!asked(&db,"other").unwrap());
         // New data replaces the old titles and seasons.
         works[0].titles.pop();works[0].titles.pop();works[0].seasons.pop();
-        store(&mut db,"q",&works).unwrap();
-        assert_eq!(known_in(&db,"Haus des Geldes",true).unwrap(),None);
+        store(&mut db,Some("q"),&works).unwrap();
+        assert_eq!(known_in(&db,"Haus des Geldes").unwrap(),None);
         let count=|db:&Connection,table:&str|db.query_row(&format!("SELECT count(*) FROM {table}"),[],|row|row.get::<_,i64>(0)).unwrap();
         assert_eq!((count(&db,"works"),count(&db,"seasons")),(1,1));
         // After a week it is asked about again, after half a year it is gone.
         db.execute("UPDATE works SET fetched_at=?1",[now()-FRESH_SECONDS]).unwrap();
         db.execute("UPDATE searches SET asked_at=?1",[now()-FRESH_SECONDS]).unwrap();
-        assert_eq!(known_in(&db,"Money Heist",true).unwrap(),Some(false));
+        assert_eq!(known_in(&db,"Money Heist").unwrap(),Some(false));
         assert!(!asked(&db,"q").unwrap());
         db.execute("UPDATE works SET fetched_at=?1",[now()-KEEP_SECONDS]).unwrap();
-        store(&mut db,"other",&[]).unwrap();
+        store(&mut db,Some("other"),&[]).unwrap();
         assert_eq!(["works","titles","seasons","searches"].map(|table|count(&db,table)),[0,0,0,1]);
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
@@ -402,6 +480,6 @@ mod tests{
 
     #[test]
     fn a_failed_request_is_an_error_and_not_an_unknown_title(){
-        assert!(find("Noah",Some(2014),false,|_,_|Err("timeout".into())).is_err());
+        assert!(find(&Search{title:"Noah".into(),year:None,series:None},|_,_|Err("timeout".into())).is_err());
     }
 }
