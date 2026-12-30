@@ -46,6 +46,11 @@ When no title is written like the release, both modes also try other usual
 spellings as complete titles: `Part 2` / `Part II` / `Part Two`, and `Mister` /
 `Mr`. In strict mode, `First aka Second` matches when both complete names belong
 to the same single work, as `First (Second)` does.
+The same last attempt drops a language or edition tag before a film's year
+(`Noah German 2014`), a lower-case scene group first in the name
+(`blow-how.to.be.single`) and an absolute number after a series title
+(`Show - 05 - S01E05`). `show.501.hdtv` is S05E01 when IMDb lists that episode
+and no other work matches.
 To opt out of strict mode, change `MATCHLAB_STRICT_MODE` to `false` and
 restart MatchLab.
 With no setting, strict remains enabled. Parsing (`/parse`) is unchanged.

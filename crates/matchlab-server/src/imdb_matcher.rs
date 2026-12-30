@@ -700,8 +700,13 @@ pub fn search(db:&Connection,title:&str,year:Option<i32>,series:bool,required_se
 }
 
 /// Other usual spellings of a title, for when no title is written like the
-/// release: "Part 2" / "Part II" / "Part Two" and "Mister" / "Mr".
-fn spelling_variants(title:&str)->Vec<String>{
+/// release: "Part 2" / "Part II" / "Part Two", "Mister" / "Mr", and the title
+/// without a tag the parser could not tell from it.
+fn spelling_variants(title:&str,series:bool,film_year:bool)->Vec<String>{
+    // Tags that stand between a film's title and its year: "Noah German 2014".
+    const TAGS:[&str;26]=["german","french","italian","spanish","english","dutch","swedish",
+        "norwegian","danish","finnish","polish","russian","hindi","multi","dl","dc","se","ee",
+        "om","3d","hsbs","imax","uncut","remastered","extended","ultimate"];
     const PARTS:[[&str;3];5]=[["1","I","One"],["2","II","Two"],["3","III","Three"],
         ["4","IV","Four"],["5","V","Five"]];
     let words=title.split_whitespace().collect::<Vec<_>>();
@@ -720,6 +725,21 @@ fn spelling_variants(title:&str)->Vec<String>{
     // The parser may already have changed "Pt 2" to "Part 2", which the
     // release text itself does not hold.
     if !variants.is_empty(){variants.insert(0,title.to_owned());}
+    if film_year{
+        let kept=words.iter().rposition(|word|!TAGS.iter().any(|tag|tag.eq_ignore_ascii_case(word)));
+        if let Some(last)=kept&&last+1<words.len(){variants.push(words[..=last].join(" "));}
+    }
+    // "Show - 05 - S01E05": the absolute number is not part of the title.
+    if series&&let Some((name,number))=title.rsplit_once(" - ")
+        &&(2..=4).contains(&number.len())&&number.bytes().all(|byte|byte.is_ascii_digit()){
+        variants.push(name.to_owned());
+    }
+    // "blow-how.to.be.single": a scene file starts with its group in lower case.
+    if let Some((group,name))=title.split_once('-')
+        &&(2..=8).contains(&group.len())&&group.bytes().all(|byte|byte.is_ascii_lowercase()||byte.is_ascii_digit())
+        &&name.contains(' ')&&!name.contains(char::is_uppercase){
+        variants.push(name.to_owned());
+    }
     variants
 }
 
@@ -746,7 +766,7 @@ pub fn search_validated(
     }
     // Nothing is written like the release. Accept another spelling only as a
     // complete title, in both modes.
-    for variant in spelling_variants(title){
+    for variant in spelling_variants(title,series,year.is_some()&&!series){
         let (hits,_)=search_inner_mode(db,&variant,year,series,required_season,
             &variant,has_episode,limit,false,true)?;
         let hits=validate(hits);
@@ -1753,6 +1773,11 @@ mod tests{
         assert_eq!(ids("Dune Part 2",Some(2024),false,0,"Dune.Part.2.2024"),["tt0000901"]);
         assert_eq!(ids("Own Spelling Part 2",Some(2020),false,0,"Own.Spelling.Part.2.2020"),["tt0000902"]);
         assert_eq!(ids("Mister Robot",None,true,1,"Mister.Robot.S01E01"),["tt4158110"]);
+        // A tag, an absolute number or a scene group the parser left in the title.
+        assert_eq!(ids("Dune Part Two German",Some(2024),false,0,"Dune.Part.Two.German.2024"),["tt0000901"]);
+        assert_eq!(ids("Mr Robot - 05",None,true,1,"Mr Robot - 05 - S01E05"),["tt4158110"]);
+        assert_eq!(ids("blow-own spelling part 2",Some(2020),false,0,"blow-own.spelling.part.2.2020"),["tt0000902"]);
+        assert!(ids("Dune Part Two German",None,true,1,"Dune.Part.Two.German.S01E01").is_empty());
         assert!(ids("The Godfather Part 3",Some(1990),false,0,"The.Godfather.Part.3.1990").is_empty());
     }
 
