@@ -55,3 +55,20 @@ To opt out of strict mode, change `MATCHLAB_STRICT_MODE` to `false` and
 restart MatchLab.
 With no setting, strict remains enabled. Parsing (`/parse`) is unchanged.
 See [strict mode behavior](API.md#strict-exact-title-matching-default). If metadata is missing or conflicting, MatchLab avoids inventing a match. See [API documentation](API.md) for request options, full responses and other endpoints.
+
+## TMDB title search (optional)
+
+Set `MATCHLAB_TMDB_TOKEN` to a TMDB API Read Access Token to look up releases
+that found nothing locally. Without it, MatchLab never contacts TMDB.
+
+- **When:** only without a local match, and only when the name has a season (a
+  series) or a year and a release quality without an episode (a film).
+- **What is accepted:** exactly one work with the complete title, as its main,
+  original, translated or alternative title. A film's year may differ by one.
+- **What decides:** TMDB only names the IMDb ID. The work must exist in the local
+  metadata, and the usual year, season and episode rules still apply.
+- **Limits:** at most eight requests a second for the whole server; more wait in
+  line and hold their match slot meanwhile, so many unknown titles slow
+  matching down. Answers, also "unknown", stay in memory for seven days.
+  After a failure TMDB is left alone for a minute and such releases get no match.
+- **Privacy:** the parsed title and the film year are sent to TMDB.

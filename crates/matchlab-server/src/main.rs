@@ -33,6 +33,7 @@ mod learned_regex;
 mod query_cache;
 mod search;
 mod search_titles;
+mod tmdb;
 #[global_allocator]
 static ALLOCATOR:mimalloc::MiMalloc=mimalloc::MiMalloc;
 
@@ -2498,14 +2499,46 @@ enum MatchPolicy { PublicApi, DashboardDiagnostic }
 fn diagnose(db_path: &PathBuf, req: &MatchRequest) -> Result<Diagnostic,String> {
     diagnose_with_policy(db_path,req,MatchPolicy::PublicApi)
 }
+/// Local metadata first. Only a release it does not know, and whose name says
+/// clearly that it is a film or a series, is looked up at TMDB.
+fn diagnose_with_policy(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+)->Result<Diagnostic,String>{
+    let local=diagnose_local(db_path,req,policy)?;
+    if local.selected.is_some()||!tmdb::enabled(){return Ok(local);}
+    let Some((title,year,series))=tmdb_query(req,&local.parsed)else{return Ok(local)};
+    let Some(imdb)=tmdb::imdb_id(title,year,series)else{return Ok(local)};
+    Ok(diagnose_known_work(db_path,req,policy,&imdb)?.unwrap_or(local))
+}
+/// A season means a series; a year and a release quality without any episode
+/// mean a film. Anything else is not certain enough to ask about.
+fn tmdb_query<'a>(req:&MatchRequest,parsed:&'a Value)->Option<(&'a str,Option<i32>,bool)>{
+    let fields=parsed.as_object()?;
+    let title=fields.get("title")?.as_str()?;
+    let year=req.year.or_else(||fields.get("year")?.as_i64().map(|year|year as i32));
+    let listed=|key:&str|fields.get(key).and_then(Value::as_array).is_some_and(|list|!list.is_empty());
+    if listed("seasons"){return (req.series!=Some(false)).then_some((title,year,true));}
+    (req.series!=Some(true)&&!listed("episodes")&&!fields.contains_key("episode_start")
+        &&year.is_some()&&parsed_quality_signal(fields)).then_some((title,year,false))
+}
+/// Matches the release again as the work TMDB named. Year, season and episode
+/// rules are the usual ones, and no other work can win.
+fn diagnose_known_work(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy,imdb:&str
+)->Result<Option<Diagnostic>,String>{
+    let mut found=diagnose_with_policy_mode(db_path,req,policy,Some(imdb))?;
+    if found.selected.as_ref().is_none_or(|winner|winner["imdb_id"]!=imdb){return Ok(None);}
+    found.reason=format!("{} (title found at TMDB)",found.reason);
+    Ok(Some(found))
+}
 /// Anime follows the strict rules in both modes: when broad matching selects
 /// an anime identity, the request is matched again strictly and that result
 /// (possibly no match) is used. A partial title such as "One Piece Movie 15"
 /// must not land on the anime series just because broad matching allows it.
-fn diagnose_with_policy(
+fn diagnose_local(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
-    let broad=diagnose_with_policy_mode(db_path,req,policy)?;
+    let broad=diagnose_with_policy_mode(db_path,req,policy,None)?;
     if broad.selected.as_ref().is_none_or(|winner|winner["season"].is_null()&&winner["episode"].is_null())
         &&let Some(found)=diagnose_compact_episode(db_path,req,policy)?
         &&broad.selected.as_ref().is_none_or(|winner|
@@ -2515,7 +2548,7 @@ fn diagnose_with_policy(
     if strict_match_mode() || !selected_is_anime(db_path,broad.selected.as_ref())?{
         return Ok(broad);
     }
-    let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy))?;
+    let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy,None))?;
     strict.reason=format!("{} (anime: strict rules)",strict.reason);
     Ok(strict)
 }
@@ -2534,7 +2567,7 @@ fn diagnose_compact_episode(
     if (1900..=2100).contains(&(season*100+episode))||episode==0{return Ok(None);}
     let request=MatchRequest{year:req.year,series:req.series,
         title:COMPACT.replace(&req.title,"${1}S${2}E${3}${4}").into_owned()};
-    let found=with_strict_match_mode(||diagnose_with_policy_mode(db_path,&request,policy))?;
+    let found=with_strict_match_mode(||diagnose_with_policy_mode(db_path,&request,policy,None))?;
     let Some(imdb)=found.selected.as_ref().and_then(|winner|winner["imdb_id"].as_str())else{return Ok(None)};
     let db=open_db(db_path).map_err(|e|e.to_string())?;
     let listed=db.query_row_cached(
@@ -2561,7 +2594,7 @@ fn selected_is_anime(db_path:&PathBuf,selected:Option<&Value>)->Result<bool,Stri
 }
 
 fn diagnose_with_policy_mode(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy,known_work:Option<&str>
 )->Result<Diagnostic,String>{
     if req.title.trim().is_empty() || req.title.len() > 4096 { return Err("title must be 1–4096 bytes".into()); }
     let mut parsed_value=parse_cached(&req.title)?;
@@ -3192,7 +3225,17 @@ fn diagnose_with_policy_mode(
     let has_episode=!episodes.is_empty()||parsed.contains_key("episode_start");
     // A verified anime part identity must not be replaced by an unrelated
     // ordinary-series folder; its original crosswalk resolver stays in charge.
-    let chosen_layer=if parsed.get("anime_title_verified")
+    let chosen_layer=if let Some(id)=known_work{
+        // Local metadata has this work under another title: use that one.
+        let name=tantivy_search::titles_by_ids(&db,&[id.to_owned()])?.into_iter()
+            .min_by_key(|row|(row.ordering,!row.original)).map(|row|row.title).unwrap_or_default();
+        let matches=imdb_matcher::search_validated(&db,&name,year,series,
+            seasons.iter().copied().max().unwrap_or(0),&name,has_episode,200,|mut hits|{
+                hits.retain(|hit|hit.imdb_id==id);
+                filter_request_imdb_candidates(&db,hits,gate)
+            }).map_err(|e|e.to_string())?;
+        Some((name,matches))
+    }else if parsed.get("anime_title_verified")
         .and_then(Value::as_bool)==Some(true){None}else{
         bottom_up_imdb_path_match(
             &db,parsed,year,series,seasons.iter().copied().max().unwrap_or(0),
@@ -4336,7 +4379,10 @@ fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result
             // One serialization for the optional ML cache and bounded
             // history queue; ownership is transferred to the writer.
             let details=serde_json::to_value(d).unwrap_or(Value::Null);
-            if cacheable && let Some(ref ns)=generation {
+            // The kept no-match would hide a title TMDB learns later, or one it
+            // could not be asked about; tmdb.rs remembers its own answers.
+            if cacheable && (d.selected.is_some()||!tmdb::enabled())
+                && let Some(ref ns)=generation {
                 learning_cache::put_match(
                     &req.title,req.year,req.series,ns,&details);
             }
@@ -4802,6 +4848,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let _=STRICT_MATCH_MODE.set(strict);
     tracing::info!(strict_mode=strict,
         "IMDb and AniDB title matching policy configured");
+    tmdb::configure(env::var("MATCHLAB_TMDB_TOKEN").ok());
+    tracing::info!(enabled=tmdb::enabled(),"TMDB title search for releases without a match");
     let db = env::var("MATCHLAB_DB").unwrap_or_else(|_|"/data/metadata.sqlite3".into());
     let host = env::var("MATCHLAB_HOST").unwrap_or_else(|_|"127.0.0.1:8766".into());
     // Bind the HTTP listener before potentially expensive startup indexing.
@@ -10464,7 +10512,7 @@ mod tests {
     /// The broad matching engine alone, without the anime strict rule. For
     /// fixtures that exercise broad discovery itself.
     fn diagnose_broad(path:&PathBuf,req:&MatchRequest)->Result<Diagnostic,String>{
-        diagnose_with_policy_mode(path,req,MatchPolicy::PublicApi)
+        diagnose_with_policy_mode(path,req,MatchPolicy::PublicApi,None)
     }
 
     #[test]
@@ -10518,6 +10566,21 @@ mod tests {
         let compact=select("harbor.lights.105.hdtv-lol").expect("compact episode");
         assert_eq!((&compact["imdb_id"],&compact["season"],&compact["episode"]),
             (&json!("tt0004444"),&json!(1),&json!(5)));
+        // TMDB names the work of an unknown title; the usual rules still apply.
+        let known=|title:&str,imdb:&str|diagnose_known_work(&path,
+            &MatchRequest{title:title.into(),year:None,series:None},MatchPolicy::PublicApi,imdb)
+            .unwrap().and_then(|found|found.selected).map(|m|(m["imdb_id"].clone(),m["episode"].clone()));
+        assert!(select("Lichter am Hafen S01E05 1080p WEB").is_none());
+        assert_eq!(known("Lichter am Hafen S01E05 1080p WEB","tt0004444"),Some((json!("tt0004444"),json!(5))));
+        assert_eq!(known("Lichter am Hafen S01E05 1080p WEB","tt0009999"),None,"not in the local metadata");
+        assert_eq!(known("Lichter am Hafen 2010 1080p BluRay","tt0004444"),None,"a series is not a film");
+        let asks=|title:&str|tmdb_query(&MatchRequest{title:title.into(),year:None,series:None},
+            &parse_cached(title).unwrap()).map(|(title,year,series)|(title.to_owned(),year,series));
+        assert_eq!(asks("Lichter am Hafen S01E05 WEB"),Some(("Lichter am Hafen".into(),None,true)));
+        assert_eq!(asks("Lichter am Hafen 2010 1080p BluRay"),Some(("Lichter am Hafen".into(),Some(2010),false)));
+        assert_eq!(asks("Lichter am Hafen 1080p BluRay"),None);
+        assert_eq!(asks("Lichter am Hafen 2010"),None);
+        assert_eq!(asks("[Group] Lichter am Hafen - 05 [1080p]"),None);
         assert_ne!(select("harbor.lights.299.hdtv-lol").map(|m|m["season"].clone()),Some(json!(2)));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
