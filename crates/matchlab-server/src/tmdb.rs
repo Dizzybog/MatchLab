@@ -1,5 +1,6 @@
-//! Optional TMDB title search for a release the local metadata does not know.
-//! TMDB only names an IMDb ID; the ordinary matching rules still decide.
+//! Optional TMDB lookups. The title search is for a release the local metadata
+//! does not know: TMDB only names an IMDb ID, the ordinary matching rules still
+//! decide. The episode dates place a release that has a date and no episode.
 use crate::{imdb_matcher::{clean_title,strict_year_matches},metadata_import::valid_imdb_id,query_cache::QueryCache};
 use serde_json::Value;
 use std::{sync::{Mutex,OnceLock},time::{Duration,Instant}};
@@ -36,18 +37,29 @@ pub fn enabled()->bool{TOKEN.get().is_some()}
 pub fn imdb_id(title:&str,year:Option<i32>,series:bool)->Option<String>{
     // shortcut: answers live in memory, store them on disk if restarts cost too many calls.
     static ANSWERS:OnceLock<QueryCache<Option<String>>>=OnceLock::new();
-    static PAUSED_UNTIL:Mutex<Option<Instant>>=Mutex::new(None);
     let token=TOKEN.get()?;
     let year=year.filter(|_|!series);
     ANSWERS.get_or_init(||QueryCache::new(20_000,Duration::from_secs(7*24*3600)))
-        .get_or_compute(format!("{series}:{year:?}:{}",title.to_lowercase()),||{
-            let paused=||PAUSED_UNTIL.lock().unwrap_or_else(|poison|poison.into_inner());
-            if paused().is_some_and(|until|Instant::now()<until){return Err("TMDB is paused".into());}
-            find(title,year,series,|path,query|get(token,path,query)).inspect_err(|error|{
-                *paused()=Some(Instant::now()+PAUSE);
-                tracing::info!(%error,"TMDB title search failed; paused for a minute");
-            })
-        },|_|true).ok().flatten()
+        .get_or_compute(format!("{series}:{year:?}:{}",title.to_lowercase()),
+            ||unless_paused(||find(title,year,series,|path,query|get(token,path,query))),
+            |_|true).ok().flatten()
+}
+
+/// Every dated episode of a series as (date, season, episode), or `None` when
+/// TMDB is off. Empty when TMDB does not know the series.
+pub fn airdates(imdb:&str)->Option<Result<Vec<(String,i64,i64)>,String>>{
+    let token=TOKEN.get()?;
+    Some(unless_paused(||episodes(imdb,|path,query|get(token,path,query))))
+}
+
+fn unless_paused<T>(ask:impl FnOnce()->Result<T,String>)->Result<T,String>{
+    static PAUSED_UNTIL:Mutex<Option<Instant>>=Mutex::new(None);
+    let paused=||PAUSED_UNTIL.lock().unwrap_or_else(|poison|poison.into_inner());
+    if paused().is_some_and(|until|Instant::now()<until){return Err("TMDB is paused".into());}
+    ask().inspect_err(|error|{
+        *paused()=Some(Instant::now()+PAUSE);
+        tracing::info!(%error,"TMDB request failed; paused for a minute");
+    })
 }
 
 /// Puts the caller in line for the next free request time and returns it.
@@ -61,7 +73,7 @@ fn next_request(line:&Mutex<Option<Instant>>,now:Instant,limit:u32)->Instant{
 fn get(token:&str,path:&str,query:&[(&str,&str)])->Result<Value,String>{
     static CLIENT:OnceLock<reqwest::blocking::Client>=OnceLock::new();
     let client=CLIENT.get_or_init(||reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5)).user_agent("MatchLab")
+        .timeout(Duration::from_secs(10)).user_agent("MatchLab")
         .build().expect("valid TMDB client"));
     static LINE:Mutex<Option<Instant>>=Mutex::new(None);
     let now=Instant::now();
@@ -78,6 +90,30 @@ fn get(token:&str,path:&str,query:&[(&str,&str)])->Result<Value,String>{
     let body=response.error_for_status().and_then(|ok|ok.text())
         .map_err(|e|e.without_url().to_string())?;
     serde_json::from_str(&body).map_err(|e|e.to_string())
+}
+
+fn episodes(imdb:&str,get:impl Fn(&str,&[(&str,&str)])->Result<Value,String>)
+    ->Result<Vec<(String,i64,i64)>,String>{
+    if !valid_imdb_id(imdb){return Ok(Vec::new());}
+    let found=get(&format!("find/{imdb}"),&[("external_source","imdb_id")])?;
+    let Some(id)=found["tv_results"][0]["id"].as_i64()else{return Ok(Vec::new())};
+    let path=format!("tv/{id}");
+    let series=get(&path,&[])?;
+    // Season 0 holds specials, often on the same date as a real episode.
+    let seasons=series["seasons"].as_array().into_iter().flatten()
+        .filter_map(|season|season["season_number"].as_i64()).filter(|season|*season>0)
+        .map(|season|format!("season/{season}")).collect::<Vec<_>>();
+    let mut dated=Vec::new();
+    // A daily show has large seasons, so ask for a few at a time.
+    for some in seasons.chunks(5){
+        let answer=get(&path,&[("append_to_response",&some.join(","))])?;
+        for episode in some.iter().filter_map(|season|answer[season]["episodes"].as_array()).flatten(){
+            if let (Some(date),Some(season),Some(number))=(episode["air_date"].as_str(),
+                episode["season_number"].as_i64(),episode["episode_number"].as_i64())
+                &&date.len()==10&&number>0{dated.push((date.to_owned(),season,number));}
+        }
+    }
+    Ok(dated)
 }
 
 fn find(title:&str,year:Option<i32>,series:bool,
@@ -171,6 +207,30 @@ mod tests{
         assert_eq!(answer("Money",None,true).0,None);
         assert_eq!(answer("Autre",None,true).0,None);
         assert_eq!(answer("1923",None,true),(None,0));
+    }
+
+    #[test]
+    fn every_regular_season_gives_its_dated_episodes(){
+        let asked=RefCell::new(Vec::new());
+        let get=|path:&str,query:&[(&str,&str)]|{
+            asked.borrow_mut().push(format!("{path} {}",query.first().map_or("",|(_,value)|value)));
+            let season=|n:i64|json!({"episodes":[
+                {"air_date":format!("20{:02}-01-20",10+n),"season_number":n,"episode_number":45},
+                {"air_date":null,"season_number":n,"episode_number":46},
+                {"air_date":"","season_number":n,"episode_number":47}]});
+            Ok(match (path,query){
+                ("find/tt0115147",_)=>json!({"tv_results":[{"id":2224}]}),
+                ("tv/2224",[])=>json!({"seasons":(0..=6).map(|n|json!({"season_number":n})).collect::<Vec<_>>()}),
+                ("tv/2224",_)=>(1..=6).map(|n|(format!("season/{n}"),season(n))).collect::<serde_json::Map<_,_>>().into(),
+                _=>json!({"tv_results":[]}),
+            })
+        };
+        let dated=episodes("tt0115147",get).unwrap();
+        assert_eq!((dated.len(),&dated[0],&dated[5]),
+            (6,&("2011-01-20".into(),1,45),&("2016-01-20".into(),6,45)));
+        assert_eq!(*asked.borrow(),["find/tt0115147 imdb_id","tv/2224 ",
+            "tv/2224 season/1,season/2,season/3,season/4,season/5","tv/2224 season/6"]);
+        assert_eq!(episodes("tt0000001",get).unwrap(),[]);
     }
 
     #[test]

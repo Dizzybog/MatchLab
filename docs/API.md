@@ -451,6 +451,13 @@ If the upstream feed fails and the cache contains no suitable episodes,
 MatchLab does not invent episode coordinates. The existing IMDb metadata
 database is never modified by these lookups.
 
+**With `MATCHLAB_TMDB_TOKEN` set**, TMDB's episode dates decide instead, and
+Cinemeta only counts on dates where TMDB has no episode. Specials (season 0) are
+not read from TMDB. The merged list is cached for seven days in
+`/data/matchlab_airdates_tmdb.sqlite3`; after a TMDB failure Cinemeta is used
+alone and TMDB is asked again after an hour. `match_source` is then
+`tmdb_airdate` or `tmdb_airdate_1day`, also for a date Cinemeta filled in.
+
 ### Matching caches: exact-input parser and shared IMDb/AniDB lookup
 
 The native Rust parser maintains a **30-second exact-input cache** shared by
