@@ -235,11 +235,11 @@ fn store(db:&mut Connection,query:Option<&str>,works:&[Work])->rusqlite::Result<
     tx.commit()
 }
 
-/// Every dated episode of a series as (date, season, episode), or `None` when
-/// TMDB is off. Empty when TMDB does not know the series.
-pub fn airdates(imdb:&str)->Option<Result<Vec<(String,i64,i64)>,String>>{
-    let token=TOKEN.get()?;
-    Some(unless_paused(||episodes(imdb,|path,query|get(token,path,query))))
+/// Every dated episode of a series as (date, season, episode). Empty when TMDB
+/// does not know the series.
+pub fn airdates(imdb:&str)->Result<Vec<(String,i64,i64)>,String>{
+    let token=TOKEN.get().ok_or("no TMDB token")?;
+    unless_paused(||episodes(imdb,|path,query|get(token,path,query)))
 }
 
 fn unless_paused<T>(ask:impl FnOnce()->Result<T,String>)->Result<T,String>{
