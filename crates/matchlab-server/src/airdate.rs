@@ -13,7 +13,7 @@ fn cache_path(metadata:&Path)->PathBuf{
     metadata.with_file_name(if crate::tmdb::enabled(){"matchlab_airdates_tmdb.sqlite3"}
         else{"matchlab_airdates.sqlite3"})
 }
-fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
+pub(crate) fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
 fn open_cache(path:&Path)->Result<Connection,String>{
     let conn=Connection::open(cache_path(path)).map_err(|e|e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3)).map_err(|e|e.to_string())?;
@@ -167,6 +167,10 @@ fn resolve_with(db:&mut Connection,id:&str,date:&str)->Result<Option<(i64,i64,St
             tx.execute("INSERT INTO episode_airdate_refresh VALUES(?1,?2)
                 ON CONFLICT(imdb_id) DO UPDATE SET refreshed_at=excluded.refreshed_at",
                 params![id,refreshed_at]).map_err(|e|e.to_string())?;
+            // TMDB's terms limit how long its data may be kept.
+            tx.execute_batch(&format!("DELETE FROM episode_airdate_refresh WHERE refreshed_at<={};
+                DELETE FROM episode_airdates WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);",
+                now()-crate::tmdb::KEEP_SECONDS)).map_err(|e|e.to_string())?;
             tx.commit().map_err(|e|e.to_string())?;
         }
         Err(e)=>{

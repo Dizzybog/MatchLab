@@ -1090,12 +1090,17 @@ pub fn titles_for_search(
 /// IMDb IDs. It does not scan the SQLite title catalog.
 pub fn titles_by_ids(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     if ids.is_empty(){return Ok(Vec::new());}
-    if let Some(id)=lookup_cache_key(db,"titles_by_ids",&ids.join(",")){
-        return TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
+    let mut found=if let Some(id)=lookup_cache_key(db,"titles_by_ids",&ids.join(",")){
+        TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
             .get_or_compute(id,||titles_by_ids_uncached(db,ids),
-                |rows|rows.len()<=LOOKUP_MAX_ALIASES);
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES)?
+    }else{titles_by_ids_uncached(db,ids)?};
+    if crate::tmdb::table_in_use(){
+        for id in ids{
+            if !found.iter().any(|row|row.imdb_id==*id){found.extend(crate::tmdb::aliases_by_id(db,id)?);}
+        }
     }
-    titles_by_ids_uncached(db,ids)
+    Ok(found)
 }
 fn titles_by_ids_uncached(db:&Connection,ids:&[String])->Result<Vec<TitleAlias>,String>{
     let (search,memory_dir)=open_search(db)?;
@@ -1198,11 +1203,13 @@ pub fn warmup(db:&Connection)->Result<(),String>{
 /// Exact-title, prefix and suffix queries remain exhaustive. Oversized
 /// candidate sets are deliberately not cached to keep memory bounded.
 pub fn title_aliases_exact(db:&Connection,key:&str)->Result<Vec<TitleAlias>,String>{
-    if let Some(id)=lookup_cache_key(db,"exact_title",key){
+    let mut found=if let Some(id)=lookup_cache_key(db,"exact_title",key){
         TITLE_LOOKUPS.get_or_init(||QueryCache::new(LOOKUP_CAP,LOOKUP_TTL))
             .get_or_compute(id,||title_aliases_exact_uncached(db,key),
-                |rows|rows.len()<=LOOKUP_MAX_ALIASES)
-    }else{title_aliases_exact_uncached(db,key)}
+                |rows|rows.len()<=LOOKUP_MAX_ALIASES)?
+    }else{title_aliases_exact_uncached(db,key)?};
+    found.extend(crate::tmdb::aliases_by_title(db,key)?);
+    Ok(found)
 }
 
 pub fn title_aliases(db:&Connection,key:&str,suffix:bool)->Result<Vec<TitleAlias>,String>{

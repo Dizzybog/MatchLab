@@ -63,13 +63,22 @@ that found nothing locally. Without it, MatchLab never contacts TMDB.
 
 - **When:** only without a local match, and only when the name has a season (a
   series) or a year and a release quality without an episode (a film).
-- **What is accepted:** exactly one work with the complete title, as its main,
-  original, translated or alternative title. A film's year may differ by one.
-- **What decides:** TMDB only names the IMDb ID. The work must exist in the local
-  metadata, and the usual year, season and episode rules still apply.
-- **Limits:** at most eight requests a second for the whole server
-  (`MATCHLAB_TMDB_RATE_LIMIT`, 1–40); more wait in
-  line and hold their match slot meanwhile, so many unknown titles slow
-  matching down. Answers, also "unknown", stay in memory for seven days.
-  After a failure TMDB is left alone for a minute and such releases get no match.
+- **What happens:** the works TMDB finds, at most five per search, are stored in
+  `/data/matchlab_tmdb.sqlite3` with all their titles, year and seasons, and the
+  release is matched again with them as extra candidates. Later releases with any
+  of those titles are matched from the table without asking TMDB.
+- **What decides:** the usual title, year, season and episode rules, as for IMDb's
+  own data. The complete title must be equal, and a film's year may differ by one.
+  A work IMDb's files do not list yet can match too, but TMDB must know its IMDb
+  ID. Where IMDb lists a series' seasons, those count, not TMDB's.
+- **Freshness:** a title is searched at most once every seven days, also when TMDB
+  does not know it. Works read again replace the old data. Works not read for 180
+  days are deleted, as TMDB's terms allow six months.
+- **Learning:** matches from TMDB's titles or dates have a `match_source` starting
+  with `tmdb` and are never used for local or community learning; TMDB's terms
+  forbid machine learning with its data.
+- **Limits:** a search takes up to six requests, at most eight a second for the
+  whole server (`MATCHLAB_TMDB_RATE_LIMIT`, 1–40); more wait in line and hold
+  their match slot meanwhile, so many unknown titles slow matching down. After a
+  failure TMDB is left alone for a minute; the table still works.
 - **Privacy:** the parsed title and the film year are sent to TMDB.
