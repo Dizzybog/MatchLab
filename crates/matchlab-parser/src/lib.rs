@@ -2641,6 +2641,49 @@ static CYRILLIC_RESOLUTION_P_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(480|576|720|1080|2160)[рР]")
         .expect("valid Cyrillic p resolution marker")
 });
+/// Season and episode words the generated handlers do not know as a pair.
+/// "Season", "Temporada" and "Saison" have their own handlers.
+macro_rules! foreign_season { () => {
+    "(?:staffel|stagione|seizoen|sezon|s[äa]song|sesong|sæson|kausi|сезон)"
+}}
+macro_rules! foreign_episode { () => {
+    "(?:folgen?|episod(?:e|es|io|i)|puntat[ae]|aflevering(?:en)?|odcin(?:ek|ki)|avsnitt|afsnit|jakso|b[öo]l[üu]m|серия|серии)"
+}}
+/// "Staffel 2 Folge 3", "2. Staffel Folge 3", "2. Sezon 3. Bölüm".
+static FOREIGN_SEASON_EPISODE_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(concat!(
+    r"(?i)(^|[ ._\-(\[])(?:", foreign_season!(), r"[ ._:-]*([0-9]{1,2})|([0-9]{1,2})[ ._-]*", foreign_season!(),
+    r")[ ._:,/|-]+(?:", foreign_episode!(), r"[ ._:-]*([0-9]{1,4})|([0-9]{1,4})[ ._-]*", foreign_episode!(),
+    r")($|[^[:alnum:]])"
+)).expect("valid foreign season and episode words"));
+/// "Dark Staffel 2" without an episode; a pack such as "Staffel 1-3" keeps its own text.
+static FOREIGN_SEASON_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"(?i)([ ._\-(\[])(?:staffel|stagione|seizoen|s[äa]song|sesong|sæson|kausi)[ ._-]*([0-9]{1,2})($|[ ._]*[^0-9 ._&+~–-]|[ ._]*$)"
+).expect("valid foreign season word"));
+/// "Pt 2" / "Pt. II". Upper-case "PT" is the Portuguese language tag, and
+/// "Pt 5.1" is a number of audio channels.
+static PART_ABBREVIATION_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"([ ._])[Pp]t[ ._]{0,2}([1-9]|I{1,3}|IV|V)($|[^[:alnum:].]|\.(?:[^0-9]|[0-9]{2}|$))"
+).expect("valid part abbreviation"));
+fn normalize_release_words(raw: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(raw);
+    for (pattern, replacement) in [
+        (&FOREIGN_SEASON_EPISODE_RE, "${1}S${2}${3}E${4}${5}${6}"),
+        (&FOREIGN_SEASON_RE, "${1}S${2}${3}"),
+        (&PART_ABBREVIATION_RE, "${1}Part${1}${2}${3}"),
+    ] {
+        if let Cow::Owned(changed) = pattern.replace(&text, replacement) {
+            text = Cow::Owned(changed);
+        }
+    }
+    text
+}
+
+/// "DDP5.1", "TrueHD 7.1", "DTS-HD.MA.5.1": the number after the point is
+/// a subwoofer channel, not absolute episode 1.
+static AUDIO_CHANNEL_PREFIX_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"(?i)(?:^|[^a-z0-9])(?:dd[p+]?a?|e?-?ac-?3|(?:he-?)?aac|dts(?:[ ._-]?(?:hd|es|x))?(?:[ ._-]?(?:hra|ma))?|true-?hd|flac|opus|l?pcm|atmos)[ ._-]*[1-9]$"
+).expect("valid audio channel prefix"));
+
 fn normalize_release_confusables(raw: &str) -> Cow<'_, str> {
     let episode = if raw.contains(['Е', 'е']) {
         CYRILLIC_EPISODE_E_RE.replace_all(raw, "${1}E")
@@ -3013,6 +3056,7 @@ fn unmarked_single_anime_episode_candidate(
     }
     let name = prefix.as_str().trim_end_matches([' ', '.', '_', '-']);
     if name.is_empty() || name.chars().filter(|c| c.is_alphabetic()).count() < 4
+        || (episode <= 2 && AUDIO_CHANNEL_PREFIX_RE.is_match(name))
         || name.split_whitespace().next_back().is_some_and(|w|
             ["season","seasons","vol","volume","part","parts","chapter",
              "chap","disc","disk","cd","film","movie","year","episode",
@@ -3378,6 +3422,14 @@ fn parse_path_component(raw: &str, translate_languages: bool) -> Result<Map<Stri
         }else{
             result.remove("title");
         }
+    }
+    // "(DivX ITA) Dark S02E03": a leading tag hid the title behind it.
+    if result.get("title").and_then(Value::as_str).is_none_or(str::is_empty)
+        && let Some((_,content))=raw.trim_start().strip_prefix('(')
+            .and_then(|rest|rest.split_once(')'))
+        && let Some(title)=engine_parse(content,translate_languages)?.remove("title")
+    {
+        result.insert("title".into(),title);
     }
     if !result.contains_key("extension") && raw.contains('.')
         && let Some(caps)=SOURCE_EXTENSION_RE.captures(raw)
@@ -3939,7 +3991,9 @@ pub fn parse_title(
 ) -> Result<Map<String, Value>, ParseError> {
     let untagged=strip_social_hashtags(raw_title);
     let date_normalized=normalize_slash_dates(&untagged);
-    let raw_title=date_normalized.as_ref();
+    // Before the path split: "Сезон: 2 / Серии: 1-8" is one coordinate.
+    let worded=normalize_release_words(&date_normalized);
+    let raw_title=worded.as_ref();
     let components=split_release_path(raw_title);
     let bluray_stream_folder=bluray_stream_folder_index(&components);
     let mut merged=Map::new();

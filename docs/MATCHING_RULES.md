@@ -42,6 +42,10 @@ prefix/suffix, inside-title and original-release recovery. Normal
 season/episode checks apply. With `MATCHLAB_STRICT_MODE=false`, the existing
 broader search (including eligible shorter, whole-word IMDb title aliases and
 original-release suffix recovery) is available without a title-length ban.
+When no title is written like the release, both modes also try other usual
+spellings as complete titles: `Part 2` / `Part II` / `Part Two`, and `Mister` /
+`Mr`. In strict mode, `First aka Second` matches when both complete names belong
+to the same single work, as `First (Second)` does.
 To opt out of strict mode, change `MATCHLAB_STRICT_MODE` to `false` and
 restart MatchLab.
 With no setting, strict remains enabled. Parsing (`/parse`) is unchanged.

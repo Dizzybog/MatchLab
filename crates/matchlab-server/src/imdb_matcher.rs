@@ -237,11 +237,16 @@ fn complete_title_alias(row:&Aka,key:&str,words:&[String],word_count:usize)->boo
         &&crate::title_normalization::title_word_count(&row.title)==word_count
 }
 
-/// One terminal pair may contain a second full title alias. Nested/multiple
+/// One terminal pair, or "First aka Second", may hold a second full alias. Nested/multiple
 /// brackets and trailing text stay ordinary literal titles, never recursion.
 fn bilingual_title_parts(title:&str)->Option<(&str,&str)>{
     let title=title.trim();
     if title.len()>512{return None;}
+    let mut names=title.split(" aka ").flat_map(|part|part.split(" AKA "));
+    if let (Some(first),Some(second),None)=(names.next(),names.next(),names.next()){
+        let (first,second)=(first.trim(),second.trim());
+        return (!first.is_empty()&&!second.is_empty()).then_some((first,second));
+    }
     let open=match title.as_bytes().last()?{b')'=>'(',b']'=>'[',_=>return None};
     let index=title.rfind(open)?;
     let first=title[..index].trim();
@@ -694,6 +699,30 @@ pub fn search(db:&Connection,title:&str,year:Option<i32>,series:bool,required_se
         has_episode,limit,false,crate::strict_match_mode()).map(|(hits,_)|hits)
 }
 
+/// Other usual spellings of a title, for when no title is written like the
+/// release: "Part 2" / "Part II" / "Part Two" and "Mister" / "Mr".
+fn spelling_variants(title:&str)->Vec<String>{
+    const PARTS:[[&str;3];5]=[["1","I","One"],["2","II","Two"],["3","III","Three"],
+        ["4","IV","Four"],["5","V","Five"]];
+    let words=title.split_whitespace().collect::<Vec<_>>();
+    let rebuilt=|at:usize,with:&str|words.iter().enumerate()
+        .map(|(index,word)|if index==at{with}else{*word}).collect::<Vec<_>>().join(" ");
+    let mut variants=Vec::new();
+    for (index,word) in words.iter().enumerate(){
+        if index>0&&words[index-1].eq_ignore_ascii_case("part")
+            &&let Some(row)=PARTS.iter().find(|row|row.iter().any(|n|n.eq_ignore_ascii_case(word))){
+            variants.extend(row.iter().filter(|n|!n.eq_ignore_ascii_case(word))
+                .map(|number|rebuilt(index,number)));
+        }else if word.eq_ignore_ascii_case("mister"){
+            variants.push(rebuilt(index,"Mr"));
+        }
+    }
+    // The parser may already have changed "Pt 2" to "Part 2", which the
+    // release text itself does not hold.
+    if !variants.is_empty(){variants.insert(0,title.to_owned());}
+    variants
+}
+
 /// Preserve the public API's final eligibility gate when an exact-only
 /// shortlist is used. If exact results fail a caller-specific gate (e.g.
 /// year evidence), retry full discovery; non-strict still rejects IMDb
@@ -710,9 +739,20 @@ pub fn search_validated(
     if !strict && exact_only && filtered.is_empty(){
         let (fallback,_) = search_inner_mode(
             db,title,year,series,required_season,release_title,has_episode,limit,true,false)?;
-        return Ok(validate(fallback));
+        let fallback=validate(fallback);
+        if !fallback.is_empty(){return Ok(fallback);}
+    }else if !filtered.is_empty(){
+        return Ok(filtered);
     }
-    Ok(filtered)
+    // Nothing is written like the release. Accept another spelling only as a
+    // complete title, in both modes.
+    for variant in spelling_variants(title){
+        let (hits,_)=search_inner_mode(db,&variant,year,series,required_season,
+            &variant,has_episode,limit,false,true)?;
+        let hits=validate(hits);
+        if !hits.is_empty(){return Ok(hits);}
+    }
+    Ok(Vec::new())
 }
 
 /// The last resort when no title holds the season: complete titles only, as
@@ -1628,6 +1668,8 @@ mod tests{
             ("Love at Second Sight [Mon Inconnue]",2019,"tt8265928"),
             ("Ichi The Killer (Koroshiya 1)",2001,"tt0296042"),
             ("El abismo (The Ledge)",2022,"tt6805938"),
+            ("Dream Horse aka Caballo sonador",2020,"tt9883996"),
+            ("Mon Inconnue AKA Love at Second Sight",2019,"tt8265928"),
         ]{
             let release=format!("{title}.{year}.1080p.WEB-DL-GROUP");
             let found=search_inner_mode(&db,title,Some(year),false,0,
@@ -1689,12 +1731,40 @@ mod tests{
     }
 
     #[test]
+    fn a_title_spelled_another_way_is_found_only_when_its_own_spelling_is_not(){
+        let db=bilingual_fixture();
+        for (id,title,year,kind) in [
+            ("tt0071562","The Godfather Part II",1974,"movie"),
+            ("tt0000901","Dune: Part Two",2024,"movie"),
+            ("tt0000902","Own Spelling Part 2",2020,"movie"),
+            ("tt0000903","Own Spelling Part II",2020,"movie"),
+            ("tt4158110","Mr. Robot",2015,"tvSeries"),
+        ]{
+            db.execute("INSERT INTO titles VALUES(?1,?2,?3,?4,'work','US',1,0,?5)",
+                params![id,title,clean_title(title),year,kind]).unwrap();
+        }
+        db.execute("INSERT INTO seasons VALUES('tt4158110',4)",[]).unwrap();
+        let ids=|title:&str,year,series,season,release:&str|
+            search_validated(&db,title,year,series,season,release,series,20,|hits|hits)
+                .unwrap().into_iter().map(|hit|hit.imdb_id).collect::<Vec<_>>();
+        assert_eq!(ids("The Godfather Part 2",Some(1974),false,0,"The.Godfather.Pt.2.1974"),["tt0071562"]);
+        // The release text says "Pt", the title says "Part".
+        assert_eq!(ids("The Godfather Part II",Some(1974),false,0,"The.Godfather.Pt.II.1974"),["tt0071562"]);
+        assert_eq!(ids("Dune Part 2",Some(2024),false,0,"Dune.Part.2.2024"),["tt0000901"]);
+        assert_eq!(ids("Own Spelling Part 2",Some(2020),false,0,"Own.Spelling.Part.2.2020"),["tt0000902"]);
+        assert_eq!(ids("Mister Robot",None,true,1,"Mister.Robot.S01E01"),["tt4158110"]);
+        assert!(ids("The Godfather Part 3",Some(1990),false,0,"The.Godfather.Part.3.1990").is_empty());
+    }
+
+    #[test]
     fn bilingual_component_grammar_is_terminal_balanced_bounded_and_nonrecursive(){
         assert_eq!(bilingual_title_parts("Caballo soñador (Dream Horse)"),
             Some(("Caballo soñador","Dream Horse")));
         assert_eq!(bilingual_title_parts("Ichi the Killer[Koroshiya 1]"),
             Some(("Ichi the Killer","Koroshiya 1")));
-        for title in ["First (Second) trailing","First ((Second))",
+        assert_eq!(bilingual_title_parts("First AKA Second"),Some(("First","Second")));
+        for title in ["First aka Second aka Third","Aka Second","First Akame",
+            "First (Second) trailing","First ((Second))",
             "First [Second)","First (Second]","First [Second] (Third)",
             "(Second)","First []","First (Second", "First Second)"]{
             assert!(bilingual_title_parts(title).is_none(),"{title}");
