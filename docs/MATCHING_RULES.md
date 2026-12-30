@@ -67,7 +67,8 @@ that found nothing locally. Without it, MatchLab never contacts TMDB.
   original, translated or alternative title. A film's year may differ by one.
 - **What decides:** TMDB only names the IMDb ID. The work must exist in the local
   metadata, and the usual year, season and episode rules still apply.
-- **Limits:** at most eight requests a second for the whole server; more wait in
+- **Limits:** at most eight requests a second for the whole server
+  (`MATCHLAB_TMDB_RATE_LIMIT`, 1–40); more wait in
   line and hold their match slot meanwhile, so many unknown titles slow
   matching down. Answers, also "unknown", stay in memory for seven days.
   After a failure TMDB is left alone for a minute and such releases get no match.

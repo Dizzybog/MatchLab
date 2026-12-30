@@ -4848,7 +4848,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let _=STRICT_MATCH_MODE.set(strict);
     tracing::info!(strict_mode=strict,
         "IMDb and AniDB title matching policy configured");
-    tmdb::configure(env::var("MATCHLAB_TMDB_TOKEN").ok());
+    tmdb::configure(env::var("MATCHLAB_TMDB_TOKEN").ok(),
+        env::var("MATCHLAB_TMDB_RATE_LIMIT").ok().as_deref())?;
     tracing::info!(enabled=tmdb::enabled(),"TMDB title search for releases without a match");
     let db = env::var("MATCHLAB_DB").unwrap_or_else(|_|"/data/metadata.sqlite3".into());
     let host = env::var("MATCHLAB_HOST").unwrap_or_else(|_|"127.0.0.1:8766".into());

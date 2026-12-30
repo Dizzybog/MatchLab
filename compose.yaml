@@ -19,6 +19,7 @@ services:
       MATCHLAB_STRICT_MODE: "${MATCHLAB_STRICT_MODE:-true}"
       # Optional: look up titles without a local match at TMDB (sends them there).
       MATCHLAB_TMDB_TOKEN: "${MATCHLAB_TMDB_TOKEN:-}"
+      MATCHLAB_TMDB_RATE_LIMIT: "${MATCHLAB_TMDB_RATE_LIMIT:-8}"
       # Total ML disk budget in GiB. 0=off, positive=on; one setting
       # automatically sizes training evidence, SQLite result cache and queue.
       MATCHLAB_ML_SIZE_GB: "${MATCHLAB_ML_SIZE_GB:-0}"

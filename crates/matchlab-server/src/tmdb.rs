@@ -8,15 +8,25 @@ const BASE:&str="https://api.themoviedb.org/3";
 /// How long TMDB is left alone after a failure, so an outage or a rate limit
 /// cannot hold up every match slot.
 const PAUSE:Duration=Duration::from_secs(60);
-/// Eight requests a second for the whole server. TMDB allows about 40.
-const REQUEST_GAP:Duration=Duration::from_millis(125);
+/// Requests a second for the whole server. TMDB allows about 40.
+const DEFAULT_RATE_LIMIT:u32=8;
 /// Results whose translated titles are read when no main title is equal.
 const MAX_DETAILS:usize=5;
 static TOKEN:OnceLock<String>=OnceLock::new();
+static RATE_LIMIT:OnceLock<u32>=OnceLock::new();
 
-pub fn configure(token:Option<String>){
+pub fn configure(token:Option<String>,rate_limit:Option<&str>)->Result<(),String>{
+    let _=RATE_LIMIT.set(parse_rate_limit(rate_limit)?);
     if let Some(token)=token.map(|raw|raw.trim().to_owned()).filter(|raw|!raw.is_empty()){
         let _=TOKEN.set(token);
+    }
+    Ok(())
+}
+fn parse_rate_limit(raw:Option<&str>)->Result<u32,String>{
+    match raw.map(str::trim).filter(|raw|!raw.is_empty()){
+        None=>Ok(DEFAULT_RATE_LIMIT),
+        Some(raw)=>raw.parse().ok().filter(|limit|(1..=40).contains(limit))
+            .ok_or_else(||"MATCHLAB_TMDB_RATE_LIMIT must be between 1 and 40".into()),
     }
 }
 pub fn enabled()->bool{TOKEN.get().is_some()}
@@ -41,9 +51,9 @@ pub fn imdb_id(title:&str,year:Option<i32>,series:bool)->Option<String>{
 }
 
 /// Puts the caller in line for the next free request time and returns it.
-fn next_request(line:&Mutex<Option<Instant>>,now:Instant)->Instant{
+fn next_request(line:&Mutex<Option<Instant>>,now:Instant,limit:u32)->Instant{
     let mut last=line.lock().unwrap_or_else(|poison|poison.into_inner());
-    let turn=last.map_or(now,|last|now.max(last+REQUEST_GAP));
+    let turn=last.map_or(now,|last|now.max(last+Duration::from_secs(1)/limit));
     *last=Some(turn);
     turn
 }
@@ -55,7 +65,8 @@ fn get(token:&str,path:&str,query:&[(&str,&str)])->Result<Value,String>{
         .build().expect("valid TMDB client"));
     static LINE:Mutex<Option<Instant>>=Mutex::new(None);
     let now=Instant::now();
-    std::thread::sleep(next_request(&LINE,now)-now);
+    let limit=RATE_LIMIT.get().copied().unwrap_or(DEFAULT_RATE_LIMIT);
+    std::thread::sleep(next_request(&LINE,now,limit)-now);
     // The address holds the title, which does not belong in a log.
     let response=client.get(format!("{BASE}/{path}")).query(query).bearer_auth(token)
         .send().map_err(|e|e.without_url().to_string())?;
@@ -163,13 +174,16 @@ mod tests{
     }
 
     #[test]
-    fn requests_are_spread_to_eight_a_second(){
+    fn requests_are_spread_to_the_rate_limit(){
         let (line,now)=(Mutex::new(None),Instant::now());
-        let waits=(0..9).map(|_|(next_request(&line,now)-now).as_millis()).collect::<Vec<_>>();
+        let waits=(0..9).map(|_|(next_request(&line,now,8)-now).as_millis()).collect::<Vec<_>>();
         assert_eq!(waits,[0,125,250,375,500,625,750,875,1000]);
         // An idle line does not make the next request wait.
         let later=now+Duration::from_secs(9);
-        assert_eq!(next_request(&line,later),later);
+        assert_eq!(next_request(&line,later,8),later);
+        assert_eq!(next_request(&line,later,20)-later,Duration::from_millis(50));
+        assert_eq!([None,Some(""),Some(" 20 ")].map(parse_rate_limit),[Ok(8),Ok(8),Ok(20)]);
+        for invalid in ["0","41","-1","fast"]{assert!(parse_rate_limit(Some(invalid)).is_err());}
     }
 
     #[test]
