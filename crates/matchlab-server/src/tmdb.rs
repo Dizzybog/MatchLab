@@ -6,7 +6,7 @@ use crate::{airdate::now,imdb_matcher::{clean_title,strict_year_matches},metadat
     query_cache::QueryCache,tantivy_search::TitleAlias,title_normalization::latin_romanizations};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::Value;
-use std::{cell::Cell,path::{Path,PathBuf},sync::{Mutex,OnceLock},time::{Duration,Instant}};
+use std::{path::{Path,PathBuf},sync::{Mutex,OnceLock},time::{Duration,Instant}};
 
 const BASE:&str="https://api.themoviedb.org/3";
 /// How long TMDB is left alone after a failure, so an outage or a rate limit
@@ -37,33 +37,29 @@ fn parse_rate_limit(raw:Option<&str>)->Result<u32,String>{
             .ok_or_else(||"MATCHLAB_TMDB_RATE_LIMIT must be between 1 and 40".into()),
     }
 }
-pub fn enabled()->bool{TOKEN.get().is_some()}
-
+pub fn enabled()->bool{
+    #[cfg(test)]
+    if TEST_TABLE.get(){return true;}
+    TOKEN.get().is_some()
+}
+#[cfg(test)]
 thread_local!{
-    // Set only for the duration of with_table on this thread.
-    static TABLE_IN_USE:Cell<bool>=const{Cell::new(false)};
+    /// Matching on this thread uses the table, without a token to ask TMDB.
+    pub static TEST_TABLE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
-/// Matching inside `f` also sees the works in the TMDB table.
-pub fn with_table<T>(f:impl FnOnce()->T)->T{
-    struct Restore(bool);
-    impl Drop for Restore{
-        fn drop(&mut self){TABLE_IN_USE.with(|used|used.set(self.0));}
-    }
-    let _restore=Restore(TABLE_IN_USE.with(|used|used.replace(true)));
-    f()
-}
+
 /// Whether a match rests on TMDB's titles or episode dates.
 pub fn is_source(selected:&Value)->bool{
     selected["match_source"].as_str().is_some_and(|source|source.starts_with("tmdb"))
 }
-pub fn table_in_use()->bool{TABLE_IN_USE.with(Cell::get)}
-
 /// Beside the metadata database, which every refresh replaces.
 fn table_path(metadata:&Path)->PathBuf{metadata.with_file_name("matchlab_tmdb.sqlite3")}
 fn open_table(metadata:&Path)->rusqlite::Result<Connection>{
     let db=Connection::open(table_path(metadata))?;
     db.busy_timeout(Duration::from_secs(3))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS works(imdb_id TEXT PRIMARY KEY,series INTEGER NOT NULL,
+    // Matching reads while a search is stored.
+    db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS works(imdb_id TEXT PRIMARY KEY,series INTEGER NOT NULL,
             year INTEGER NOT NULL,max_season INTEGER NOT NULL,fetched_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS titles(imdb_id TEXT NOT NULL,title TEXT NOT NULL,clean_title TEXT NOT NULL,
             original INTEGER NOT NULL,ordering INTEGER NOT NULL,PRIMARY KEY(imdb_id,title));
@@ -73,9 +69,11 @@ fn open_table(metadata:&Path)->rusqlite::Result<Connection>{
         CREATE TABLE IF NOT EXISTS searches(query TEXT PRIMARY KEY,asked_at INTEGER NOT NULL);")?;
     Ok(db)
 }
-/// Season queries on this metadata connection then also see TMDB's seasons, for
-/// series IMDb has none for: a temporary view hides the table of the same name.
+/// Title lookups on this metadata connection then also give TMDB's works, and
+/// season queries see TMDB's seasons for series IMDb has none for: a temporary
+/// view hides the table of the same name.
 pub fn attach_table(db:&Connection,metadata:&Path)->rusqlite::Result<()>{
+    open_table(metadata)?;
     db.execute("ATTACH ?1 AS tmdb",[table_path(metadata).to_string_lossy()])?;
     db.execute_batch("CREATE TEMP VIEW seasons AS SELECT imdb_id,max_season FROM main.seasons
         UNION ALL SELECT imdb_id,max_season FROM tmdb.works w WHERE max_season>0
@@ -95,15 +93,17 @@ fn aliases(db:&Connection,column:&str,value:&str)->rusqlite::Result<Vec<TitleAli
                 ordering:row.get(6)?,media_type:if series{"tvSeries"}else{"movie"}.into()})
         })?.collect()
 }
-/// TMDB's works with this normalized title; none outside `with_table`.
-pub fn aliases_by_title(db:&Connection,key:&str)->Result<Vec<TitleAlias>,String>{
-    if !table_in_use(){return Ok(Vec::new());}
-    aliases(db,"clean_title",key).map_err(|e|e.to_string())
-}
-/// TMDB's titles of this work; none outside `with_table`.
-pub fn aliases_by_id(db:&Connection,imdb:&str)->Result<Vec<TitleAlias>,String>{
-    if !table_in_use(){return Ok(Vec::new());}
-    aliases(db,"imdb_id",imdb).map_err(|e|e.to_string())
+/// TMDB's works with this normalized title.
+pub fn aliases_by_title(db:&Connection,key:&str)->Vec<TitleAlias>{lookup(db,"clean_title",key)}
+/// TMDB's titles of this work.
+pub fn aliases_by_id(db:&Connection,imdb:&str)->Vec<TitleAlias>{lookup(db,"imdb_id",imdb)}
+fn lookup(db:&Connection,column:&str,value:&str)->Vec<TitleAlias>{
+    // Learning, search and imports use connections without the table.
+    if db.is_readonly("tmdb").is_err(){return Vec::new();}
+    aliases(db,column,value).unwrap_or_else(|error|{
+        tracing::warn!(%error,"could not read the TMDB table");
+        Vec::new()
+    })
 }
 
 /// Whether the table has a work with this title, and if so whether every such

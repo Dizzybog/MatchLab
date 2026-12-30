@@ -849,6 +849,12 @@ fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,require
         }
     }
     let mut discovered=exact(db,&key)?;
+    // TMDB is asked about a film by year, so a film the table has from another
+    // year must not stand in for the one it has not been asked about.
+    if !series{
+        discovered.retain(|row|is_series(&row.media_type)||year_eligible(true,year,row.year)
+            ||!crate::tantivy_search::rests_on_tmdb(db,&row.imdb_id,&row.title).unwrap_or(false));
+    }
     if strict {
         // Compact ASCII keys may collide for Unicode titles (Bleach vs
         // BLEACH 千年血戦篇). Require the entire imported IMDb alias to match

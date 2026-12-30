@@ -58,19 +58,21 @@ See [strict mode behavior](API.md#strict-exact-title-matching-default). If metad
 
 ## TMDB title search (optional)
 
-Set `MATCHLAB_TMDB_TOKEN` to a TMDB API Read Access Token to look up releases
-that found nothing locally. Without it, MatchLab never contacts TMDB.
+Set `MATCHLAB_TMDB_TOKEN` to a TMDB API Read Access Token to extend the IMDb
+metadata with titles and works from TMDB. Without it, MatchLab never contacts TMDB.
 
-- **When:** only without a local match, and only when the name has a season (a
-  series) or a year and a release quality without an episode (a film).
-- **What happens:** the works TMDB finds, at most five per search, are stored in
-  `/data/matchlab_tmdb.sqlite3` with all their titles, year and seasons, and the
-  release is matched again with them as extra candidates. Later releases with any
-  of those titles are matched from the table without asking TMDB.
-- **What decides:** the usual title, year, season and episode rules, as for IMDb's
-  own data. The complete title must be equal, and a film's year may differ by one.
-  A work IMDb's files do not list yet can match too, but TMDB must know its IMDb
-  ID. Where IMDb lists a series' seasons, those count, not TMDB's.
+- **The table:** the works TMDB finds, at most five per search, are stored in
+  `/data/matchlab_tmdb.sqlite3` with all their titles, year and seasons. Every
+  match uses them as candidates beside IMDb's, under the same title, year, season
+  and episode rules. A work IMDb's files do not list yet can match too, but TMDB
+  must know its IMDb ID.
+- **Who decides what:** only a complete, equal title finds a work in the table. For
+  a work IMDb lists, TMDB only adds titles; IMDb's type, year and seasons stay. A
+  film only TMDB has must be within one year of the release's year.
+- **When TMDB is asked:** only when the release matches nothing, and its name has a
+  season (a series) or a year and a release quality without an episode (a film).
+  It is then matched again. A match that rests on a table entry older than seven
+  days also makes MatchLab read it again.
 - **Freshness:** a title is searched at most once every seven days, also when TMDB
   does not know it. Works read again replace the old data. Works not read for 180
   days are deleted, as TMDB's terms allow six months.
