@@ -1,11 +1,14 @@
 //! Keyless Cinemeta airdate lookup, adapted from Comet's episode index approach.
 //! With a TMDB token, TMDB's dates lead and Cinemeta fills in the missing ones.
 //! The cache is separate from the atomically replaced IMDb metadata database.
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::{io::Read,path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH,Duration}};
+use std::{collections::HashSet,io::Read,path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH,Duration}};
 
 const TTL:i64=7*24*3600;
+/// A source without dates for a series, or one that failed, is asked again sooner.
+const EMPTY_TTL:i64=24*3600;
+const FAILED_TTL:i64=3600;
 const MAX_BYTES:usize=16*1024*1024;
 
 fn cache_path(metadata:&Path)->PathBuf{
@@ -21,6 +24,8 @@ fn open_cache(path:&Path)->Result<Connection,String>{
         imdb_id TEXT NOT NULL,air_date TEXT NOT NULL,season INTEGER NOT NULL,episode INTEGER NOT NULL,
         PRIMARY KEY(imdb_id,air_date,season,episode));
         CREATE TABLE IF NOT EXISTS episode_airdate_refresh(imdb_id TEXT PRIMARY KEY,refreshed_at INTEGER NOT NULL);
+        -- With TMDB: when Cinemeta was asked about a date TMDB lacks.
+        CREATE TABLE IF NOT EXISTS cinemeta_refresh(imdb_id TEXT PRIMARY KEY,refreshed_at INTEGER NOT NULL);
         -- The (imdb_id,air_date,season,episode) PRIMARY KEY already
         -- covers the lookup; remove the redundant index on existing caches.
         DROP INDEX IF EXISTS episode_airdates_lookup;")
@@ -101,8 +106,8 @@ fn fetch(id:&str)->Result<Vec<(String,i64,i64)>,String>{
     if response.content_length().is_some_and(|n|n>MAX_BYTES as u64){return Err("Cinemeta response too large".into());}
     let bytes=read_response(response)?;
     let json:Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-    let videos=json.pointer("/meta/videos").and_then(Value::as_array)
-        .ok_or("Cinemeta response missing meta.videos")?;
+    // Cinemeta answers without videos for a series it does not know.
+    let videos=json.pointer("/meta/videos").and_then(Value::as_array).into_iter().flatten();
     let mut out=Vec::new();
     for video in videos{
         let Some(season)=video["season"].as_i64() else{continue;};
@@ -113,7 +118,6 @@ fn fetch(id:&str)->Result<Vec<(String,i64,i64)>,String>{
             if season>=0&&episode>0{out.push((date.to_string(),season,episode));}
         }
     }
-    if out.is_empty(){return Err("Cinemeta returned no dated episodes".into());}
     Ok(out)
 }
 thread_local!{
@@ -128,71 +132,108 @@ pub fn resolve(metadata:&Path,id:&str,date:&str)->Result<Option<(i64,i64,String)
         Some((cached,db)) if cached==path=>db,
         _=>open_cache(metadata)?,
     };
-    let result=resolve_with(&mut db,id,date);
+    let result=resolve_with(&mut db,id,date,crate::tmdb::enabled().then_some(crate::tmdb::airdates),fetch);
     CACHE_DB.with(|slot|*slot.borrow_mut()=Some((path,db)));
     result
 }
-/// The sources can number a series differently, so Cinemeta only counts on a
-/// date where TMDB has no episode at all.
-fn merge(mut tmdb:Vec<(String,i64,i64)>,cinemeta:Result<Vec<(String,i64,i64)>,String>)
-    ->Result<Vec<(String,i64,i64)>,String>{
-    if tmdb.is_empty(){return cinemeta;}
-    let dates=tmdb.iter().map(|(date,..)|date.clone()).collect::<std::collections::HashSet<_>>();
-    tmdb.extend(cinemeta.unwrap_or_default().into_iter().filter(|(date,..)|!dates.contains(date)));
-    Ok(tmdb)
-}
-fn resolve_with(db:&mut Connection,id:&str,date:&str)->Result<Option<(i64,i64,String)>,String>{
-    let refreshed:Option<i64>=match db.query_row("SELECT refreshed_at FROM episode_airdate_refresh WHERE imdb_id=?1",
-        [id],|r|r.get(0)){
-        Ok(v)=>Some(v),Err(rusqlite::Error::QueryReturnedNoRows)=>None,Err(e)=>return Err(e.to_string())
-    };
-    if refreshed.is_some_and(|at|now()-at<TTL){return lookup_with_day_tolerance(db,id,date);}
-    let (fetched,refreshed_at)=match crate::tmdb::airdates(id){
-        None=>(fetch(id),now()),
-        Some(Ok(rows))=>(merge(rows,fetch(id)),now()),
-        // Cinemeta alone for now; ask TMDB again in an hour.
-        Some(Err(_))=>(fetch(id),now()-TTL+3600),
-    };
-    match fetched{
-        Ok(rows)=>{
-            let tx=db.transaction().map_err(|e|e.to_string())?;
-            tx.execute("DELETE FROM episode_airdates WHERE imdb_id=?1",[id]).map_err(|e|e.to_string())?;
-            {
-                let mut stmt=tx.prepare("INSERT OR IGNORE INTO episode_airdates VALUES(?1,?2,?3,?4)")
-                    .map_err(|e|e.to_string())?;
-                for (air_date,season,episode) in rows{
-                    stmt.execute(params![id,air_date,season,episode]).map_err(|e|e.to_string())?;
-                }
-            }
-            tx.execute("INSERT INTO episode_airdate_refresh VALUES(?1,?2)
-                ON CONFLICT(imdb_id) DO UPDATE SET refreshed_at=excluded.refreshed_at",
-                params![id,refreshed_at]).map_err(|e|e.to_string())?;
-            // TMDB's terms limit how long its data may be kept.
-            tx.execute_batch(&format!("DELETE FROM episode_airdate_refresh WHERE refreshed_at<={};
-                DELETE FROM episode_airdates WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);",
-                now()-crate::tmdb::KEEP_SECONDS)).map_err(|e|e.to_string())?;
-            tx.commit().map_err(|e|e.to_string())?;
+type Answer=Result<Vec<(String,i64,i64)>,String>;
+fn resolve_with(db:&mut Connection,id:&str,date:&str,tmdb:Option<fn(&str)->Answer>,
+    cinemeta:impl FnOnce(&str)->Answer)->Result<Option<(i64,i64,String)>,String>{
+    let sql=|error:rusqlite::Error|error.to_string();
+    if let Some(tmdb)=tmdb{
+        if due(db,"episode_airdate_refresh",id).map_err(sql)?{
+            save(db,"TMDB","episode_airdate_refresh",id,tmdb(id)).map_err(sql)?;
         }
-        Err(e)=>{
-            tracing::debug!(imdb_id=%id,error=%e,"Cinemeta airdate refresh failed");
-            // Stale cache is preferable to failing the ordinary matcher.
+        // The sources can number a series differently, so Cinemeta is only asked
+        // about, and only counts on, a date where TMDB has no episode at all.
+        if lookup_exact(db,id,date)?==DateLookup::Missing&&due(db,"cinemeta_refresh",id).map_err(sql)?{
+            save(db,"Cinemeta","cinemeta_refresh",id,cinemeta(id)).map_err(sql)?;
         }
+    }else if due(db,"episode_airdate_refresh",id).map_err(sql)?{
+        save(db,"Cinemeta","episode_airdate_refresh",id,cinemeta(id)).map_err(sql)?;
     }
     lookup_with_day_tolerance(db,id,date)
+}
+fn due(db:&Connection,table:&str,id:&str)->rusqlite::Result<bool>{
+    let asked:Option<i64>=db.query_row(&format!("SELECT refreshed_at FROM {table} WHERE imdb_id=?1"),
+        [id],|row|row.get(0)).optional()?;
+    Ok(asked.is_none_or(|at|now()-at>=TTL))
+}
+/// The leading source replaces the stored dates; Cinemeta's fill-in only adds
+/// dates that have no episode. Without new dates the stored ones stay.
+fn save(db:&mut Connection,source:&str,table:&str,id:&str,answer:Answer)->rusqlite::Result<()>{
+    let (rows,ttl)=match answer{
+        Ok(rows)=>{
+            tracing::debug!(imdb_id=%id,source,episodes=rows.len(),"episode dates read");
+            let ttl=if rows.is_empty(){EMPTY_TTL}else{TTL};
+            (rows,ttl)
+        }
+        Err(error)=>{
+            tracing::debug!(imdb_id=%id,source,%error,"episode dates not read");
+            (Vec::new(),FAILED_TTL)
+        }
+    };
+    let tx=db.transaction()?;
+    if table=="episode_airdate_refresh"&&!rows.is_empty(){
+        tx.execute("DELETE FROM episode_airdates WHERE imdb_id=?1",[id])?;
+        tx.execute("DELETE FROM cinemeta_refresh WHERE imdb_id=?1",[id])?;
+    }
+    {
+        let taken=tx.prepare("SELECT DISTINCT air_date FROM episode_airdates WHERE imdb_id=?1")?
+            .query_map([id],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        let mut insert=tx.prepare("INSERT OR IGNORE INTO episode_airdates VALUES(?1,?2,?3,?4)")?;
+        for (air_date,season,episode) in rows.iter().filter(|(date,..)|!taken.contains(date)){
+            insert.execute(params![id,air_date,season,episode])?;
+        }
+    }
+    tx.execute(&format!("INSERT OR REPLACE INTO {table} VALUES(?1,?2)"),params![id,now()-TTL+ttl])?;
+    // TMDB's terms limit how long its data may be kept.
+    tx.execute_batch(&format!("DELETE FROM episode_airdate_refresh WHERE refreshed_at<={};
+        DELETE FROM episode_airdates WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);
+        DELETE FROM cinemeta_refresh WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);",
+        now()-crate::tmdb::KEEP_SECONDS))?;
+    tx.commit()
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
     #[test]
-    fn cinemeta_only_fills_dates_tmdb_lacks(){
+    fn cinemeta_is_only_asked_about_dates_tmdb_lacks(){
+        let folder=std::env::temp_dir().join(format!("matchlab-airdate-sources-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut db=open_cache(&folder.join("metadata.sqlite3")).unwrap();
         let row=|date:&str,season,episode|(date.to_owned(),season,episode);
-        let cinemeta=||Ok(vec![row("2022-01-20",27,45),row("2022-01-21",27,46)]);
-        assert_eq!(merge(vec![row("2022-01-20",27,44)],cinemeta()).unwrap(),
-            [row("2022-01-20",27,44),row("2022-01-21",27,46)]);
-        assert_eq!(merge(Vec::new(),cinemeta()),cinemeta());
-        assert_eq!(merge(vec![row("2022-01-20",27,44)],Err("down".into())).unwrap().len(),1);
-        assert!(merge(Vec::new(),Err("down".into())).is_err());
+        let not_asked:fn(&str)->Answer=|_|panic!("must not be asked");
+        let tmdb:fn(&str)->Answer=|_|Ok(vec![("2022-01-20".into(),27,44)]);
+        let nothing:fn(&str)->Answer=|_|Ok(Vec::new());
+        let failed:fn(&str)->Answer=|_|Err("down".into());
+        let cinemeta=|_:&str|Ok(vec![row("2022-01-20",1,1),row("2022-01-25",27,46)]);
+        // TMDB has the date: Cinemeta is left alone.
+        assert_eq!(resolve_with(&mut db,"tt1","2022-01-20",Some(tmdb),not_asked).unwrap(),Some((27,44,"2022-01-20".into())));
+        // It fills another date, but does not touch TMDB's, and both are kept.
+        assert_eq!(resolve_with(&mut db,"tt1","2022-01-25",Some(not_asked),cinemeta).unwrap(),Some((27,46,"2022-01-25".into())));
+        assert_eq!(resolve_with(&mut db,"tt1","2022-01-20",Some(not_asked),not_asked).unwrap(),Some((27,44,"2022-01-20".into())));
+        assert_eq!(resolve_with(&mut db,"tt1","2022-03-01",Some(not_asked),not_asked).unwrap(),None);
+        // No dates are remembered for a day, a failure for an hour.
+        for (id,answer,wait) in [("tt2",nothing,EMPTY_TTL),("tt3",failed,FAILED_TTL)]{
+            for sources in [(answer,answer),(not_asked,not_asked)]{
+                assert_eq!(resolve_with(&mut db,id,"2022-01-20",Some(sources.0),sources.1).unwrap(),None);
+            }
+            for table in ["episode_airdate_refresh","cinemeta_refresh"]{
+                assert!(!due(&db,table,id).unwrap());
+                db.execute(&format!("UPDATE {table} SET refreshed_at=refreshed_at-?1 WHERE imdb_id=?2"),params![wait,id]).unwrap();
+                assert!(due(&db,table,id).unwrap());
+            }
+        }
+        // TMDB's later answer replaces what Cinemeta filled in meanwhile.
+        assert!(resolve_with(&mut db,"tt3","2022-01-20",Some(failed),cinemeta).unwrap()==Some((1,1,"2022-01-20".into())));
+        db.execute("UPDATE episode_airdate_refresh SET refreshed_at=0 WHERE imdb_id='tt3'",[]).unwrap();
+        assert_eq!(resolve_with(&mut db,"tt3","2022-01-20",Some(tmdb),not_asked).unwrap(),Some((27,44,"2022-01-20".into())));
+        // Without TMDB Cinemeta leads.
+        assert_eq!(resolve_with(&mut db,"tt4","2022-01-25",None,cinemeta).unwrap(),Some((27,46,"2022-01-25".into())));
+        drop(db);
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
     fn response_limit_applies_without_content_length(){
