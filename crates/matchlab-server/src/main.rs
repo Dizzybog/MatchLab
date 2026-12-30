@@ -2504,25 +2504,39 @@ fn diagnose(db_path: &PathBuf, req: &MatchRequest) -> Result<Diagnostic,String> 
     diagnose_with_policy(db_path,req,MatchPolicy::PublicApi)
 }
 /// The local metadata is IMDb's, extended with the TMDB table. TMDB itself is
-/// only asked about a title that finds nothing there, or only an old copy.
+/// only asked about a title that no work there has, or only an old copy.
 fn diagnose_with_policy(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
     let found=diagnose_extended(db_path,req,policy)?;
-    if !tmdb::enabled()||found.selected.as_ref().is_some_and(|winner|!tmdb::is_source(winner)){return Ok(found);}
+    if !tmdb::enabled(){return Ok(found);}
+    let exact=matched_exactly(db_path,&req.title,&found)?;
+    if exact&&!found.selected.as_ref().is_some_and(tmdb::is_source){return Ok(found);}
     let Some(search)=tmdb_search(req,&found.parsed)else{return Ok(found)};
     let title=search.title.clone();
     let known=||tmdb::known(db_path,&title);
-    if found.selected.is_some()&&known()!=Some(false)
+    if exact&&known()!=Some(false)
         ||!without_match_slot(||tmdb::learn(db_path,search))||known().is_none(){return Ok(found);}
     let again=diagnose_extended(db_path,req,policy)?;
     Ok(if again.selected.is_some(){again}else{found})
+}
+/// Whether the selected work has the release's title: as the parser read it, as
+/// a longer title the release spells out ("The Office" US), or at AniDB.
+fn matched_exactly(db_path:&PathBuf,release:&str,found:&Diagnostic)->Result<bool,String>{
+    let Some(winner)=found.selected.as_ref()else{return Ok(false)};
+    let title=imdb_matcher::clean_title(found.parsed["title"].as_str().unwrap_or_default());
+    let matched=imdb_matcher::clean_title(winner["matched_title"].as_str().unwrap_or_default());
+    if matched==title||matched.contains(&title)&&imdb_matcher::clean_title(release).contains(&matched){return Ok(true);}
+    Ok(selected_is_anime(db_path,Some(winner))?
+        &&tantivy_search::anime_aliases(&*open_db(db_path).map_err(|e|e.to_string())?,&title,title.len())?
+            .iter().any(|alias|alias.clean_title==title))
 }
 /// Marks a match that rests on TMDB's data.
 fn diagnose_extended(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
     let mut found=diagnose_local(db_path,req,policy)?;
+    if found.selected.is_none()&&let Some(film)=diagnose_dated_film(db_path,req,policy,&found.parsed)?{found=film;}
     if tmdb::enabled()&&let Some(winner)=found.selected.as_mut()&&!tmdb::is_source(winner)
         &&let (Some(imdb),Some(title))=(winner["imdb_id"].as_str(),winner["matched_title"].as_str())
         &&tantivy_search::rests_on_tmdb(&*open_db(db_path).map_err(|e|e.to_string())?,imdb,title)?{
@@ -2530,6 +2544,19 @@ fn diagnose_extended(
         found.reason=format!("{} (title found at TMDB)",found.reason);
     }
     Ok(found)
+}
+/// A date without an episode means a series. When no series fits, the date can
+/// be a film's, but only of a film with exactly this title and year.
+fn diagnose_dated_film(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy,parsed:&Value
+)->Result<Option<Diagnostic>,String>{
+    let listed=|key:&str|parsed[key].as_array().is_some_and(|list|!list.is_empty());
+    if req.series.is_some()||req.year.is_some()||listed("seasons")||listed("episodes"){return Ok(None);}
+    let Some(year)=parsed["date"].as_str().and_then(|date|date.get(..4)?.parse::<i32>().ok())else{return Ok(None)};
+    let film=diagnose_local(db_path,&MatchRequest{title:req.title.clone(),year:Some(year),series:Some(false)},policy)?;
+    Ok(film.selected.as_ref().is_some_and(|winner|winner["category"]=="movie"&&winner["year"]==year
+        &&imdb_matcher::clean_title(winner["matched_title"].as_str().unwrap_or_default())
+            ==imdb_matcher::clean_title(film.parsed["title"].as_str().unwrap_or_default())).then_some(film))
 }
 /// A season or an episode means a series, a year without them a film; otherwise
 /// TMDB is asked about both.
@@ -3724,7 +3751,7 @@ fn diagnose_with_policy_mode(
     }
     // Date-only releases use TMDB and Cinemeta episode dates; explicit SxxExx coordinates take precedence.
     if airdate_only {
-        if let (Some(date),Some(winner))=(dated.as_ref(),selected.as_mut()){
+        if let (Some(date),Some(winner))=(dated.as_ref(),selected.as_mut().filter(|winner|winner["category"]=="series")){
             if let Some(id)=winner["imdb_id"].as_str().map(str::to_owned){
                 match airdate::resolve(db_path,&id,date){
                     Ok(Some((season,episode,actual_air_date)))=>{
@@ -4261,7 +4288,7 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // A semantic matcher change must invalidate old persistent ML match results,
 // even when metadata.sqlite3, learned regex rules and the strict-mode flag
 // are unchanged. Bump this revision when altering title/year eligibility.
-const MATCHER_SEMANTIC_REVISION:&str="worldwide-rename-broad-v13";
+const MATCHER_SEMANTIC_REVISION:&str="worldwide-rename-broad-v14";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
     // A kept result must not outlive the source of its episode date.
     let tmdb=if tmdb::enabled(){":tmdb2"}else{""};
@@ -4382,9 +4409,9 @@ fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result
             // One serialization for the optional ML cache and bounded
             // history queue; ownership is transferred to the writer.
             let details=serde_json::to_value(d).unwrap_or(Value::Null);
-            // The kept no-match would hide a title TMDB learns later, or one it
+            // A kept result without the exact title would hide one TMDB learns later, or
             // could not be asked about; the TMDB table remembers its own answers.
-            if cacheable && (d.selected.is_some()||!tmdb::enabled())
+            if cacheable && (!tmdb::enabled()||matched_exactly(&state.db,&req.title,d).unwrap_or(false))
                 && !d.selected.as_ref().is_some_and(tmdb::is_source)
                 && let Some(ref ns)=generation {
                 learning_cache::put_match(
@@ -10567,7 +10594,8 @@ mod tests {
                 title_type TEXT,language TEXT);
             INSERT INTO titles VALUES
                 ('tt0003333','Wave Pirates','wavepirates',1999,'series','',1,0,'tvSeries'),
-                ('tt0004444','Harbor Lights','harborlights',2010,'series','',1,0,'tvSeries');
+                ('tt0004444','Harbor Lights','harborlights',2010,'series','',1,0,'tvSeries'),
+                ('tt0009999','Silver Orchard','silverorchard',2010,'movie','',1,0,'movie');
             INSERT INTO seasons VALUES ('tt0003333',1),('tt0004444',1);
             INSERT INTO season_episodes VALUES ('tt0003333',1,500,500),('tt0004444',1,10,10);
             INSERT INTO imdb_ratings VALUES ('tt0003333',300000),('tt0004444',50000);
@@ -10591,6 +10619,21 @@ mod tests {
         let compact=select("harbor.lights.105.hdtv-lol").expect("compact episode");
         assert_eq!((&compact["imdb_id"],&compact["season"],&compact["episode"]),
             (&json!("tt0004444"),&json!(1),&json!(5)));
+        // A full date can be a film's, but only with exactly its title and year.
+        let film=select("Silver.Orchard.2010.07.16.1080p.BluRay").expect("dated film");
+        assert_eq!((&film["imdb_id"],&film["season"]),(&json!("tt0009999"),&Value::Null));
+        for other in ["Silver.Orchard.2011.07.16.1080p","Silver.Orchard.Extra.2010.07.16.1080p"]{
+            assert!(select(other).is_none(),"{other}");
+        }
+        // TMDB is asked unless the match has the release's own title.
+        let exact=|release:&str,parsed:&str,imdb:&str,matched:&str|matched_exactly(&path,release,&Diagnostic{
+            parsed:json!({"title":parsed}),selected:Some(json!({"imdb_id":imdb,"matched_title":matched})),
+            normalized_title:String::new(),imdb_candidates:Vec::new(),anime_candidate:None,anidb_candidate:None,
+            reason:String::new()}).unwrap();
+        assert!(exact("Harbor.Lights.S01E05","Harbor Lights","tt0004444","Harbor Lights"));
+        assert!(exact("Harbor.Lights.US.S01E05","Harbor Lights","tt0004444","Harbor Lights (U.S.)"));
+        assert!(!exact("Harbor.Lights.S01E05","Harbor Lights","tt0004444","Harbor Lights Tonight"));
+        assert!(!exact("Pokemon.the.Series.S01E01","Pokemon the Series","tt0004444","The Series"));
         // The TMDB table extends the metadata: another title of a known series, a
         // series IMDb lacks, and films of which only the year tells which.
         assert_eq!(tmdb::known(&path,"Lichter am Hafen"),None);

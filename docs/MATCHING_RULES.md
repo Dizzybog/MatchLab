@@ -12,7 +12,7 @@ Title matching preserves word boundaries in addition to Tantivy's compact normal
 
 ## Production year
 
-**Strict production-year rule:** If a torrent filename supplies a year (or the `/match` request explicitly supplies one), the selected IMDb identity **must have that exact year**. Candidates with another year or no valid year are excluded, including AniDB-linked IMDb identities and episode-driven promotions. A release without a production year retains the existing title/episode matching rules. Non-strict mode continues to rank approximate years instead of excluding them. Date-based episodes use their separate airdate logic rather than interpreting an episode airdate as a show's production year.
+**Strict production-year rule:** If a torrent filename supplies a year (or the `/match` request explicitly supplies one), the selected IMDb identity **must have that exact year**. Candidates with another year or no valid year are excluded, including AniDB-linked IMDb identities and episode-driven promotions. A release without a production year retains the existing title/episode matching rules. Non-strict mode continues to rank approximate years instead of excluding them. Date-based episodes use their separate airdate logic rather than interpreting an episode airdate as a show's production year. If no series fits such a date, a film with exactly the release's title and the date's year is selected.
 
 The year in this example identifies the 2005 series. `Supernatural` also names
 an anime series; without a production year, exact anime-title priority can
@@ -69,7 +69,10 @@ metadata with titles and works from TMDB. Without it, MatchLab never contacts TM
 - **Who decides what:** only a complete, equal title finds a work in the table. For
   a work IMDb lists, TMDB only adds titles; IMDb's type, year and seasons stay. A
   film only TMDB has must be within one year of the release's year.
-- **When TMDB is asked:** for every title that matches nothing. A season or an
+- **When TMDB is asked:** for every title that matches nothing, or only a work
+  without exactly that title, such as "The Series" for `Pokemon.the.Series.S01E01`.
+  A longer title the release spells out and an AniDB title count as exact. If TMDB
+  has nothing better, the first match stays. A season or an
   episode means a series is searched, a year without them a film, otherwise both.
   The release is then matched again. A match that rests on a table entry older than
   seven days also makes MatchLab read it again.
@@ -83,7 +86,7 @@ metadata with titles and works from TMDB. Without it, MatchLab never contacts TM
   a second for the whole server (`MATCHLAB_TMDB_RATE_LIMIT`, 1–40). Works
   that visibly have the title are read first; the others follow when no match waits.
   It runs in the background, and a match waits at most five seconds for it without holding a match
-  slot. After that the answer is no match, and the works are in the table for the
+  slot. After that the answer is what IMDb gave, and the works are in the table for the
   next time. Up to 1,000 titles wait in line; it is lost at a restart. After a
   failure TMDB is left alone for a minute; the table still works.
 - **Privacy:** the parsed title and the film year are sent to TMDB.
