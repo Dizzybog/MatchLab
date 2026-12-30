@@ -9,6 +9,7 @@
 | `MATCHLAB_METADATA_REFRESH_HOURS` | `168` | Metadata refresh interval |
 | `MATCHLAB_MAX_CONCURRENT_MATCHES` | `4` | Maximum concurrent matches (example uses 2) |
 | `MATCHLAB_TMDB_TOKEN` | Unset | TMDB API Read Access Token. When set, titles without a local match are [looked up at TMDB](MATCHING_RULES.md#tmdb-title-search-optional) |
+| `MATCHLAB_TMDB_RATE_LIMIT` | `8` | TMDB requests a second for the whole server, 1–40. TMDB allows about 40 |
 | `MATCHLAB_ML_SIZE_GB` | `0` | Single local ML control: 0=off, 1–128 GiB total budget; automatically scales examples, cache and queue |
 | `MATCHLAB_ML_LIVE_REGEX_ENABLED` | `true` | Optional emergency opt-out: train without activating new regex rules |
 | `MATCHLAB_ML_CACHE_ENABLED` | `true` when ML is on | Optional opt-out for cached results |
