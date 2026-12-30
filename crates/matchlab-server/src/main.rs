@@ -2506,12 +2506,41 @@ fn diagnose_with_policy(
     db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
 )->Result<Diagnostic,String>{
     let broad=diagnose_with_policy_mode(db_path,req,policy)?;
+    if broad.selected.as_ref().is_none_or(|winner|winner["season"].is_null()&&winner["episode"].is_null())
+        &&let Some(found)=diagnose_compact_episode(db_path,req,policy)?
+        &&broad.selected.as_ref().is_none_or(|winner|
+            found.selected.as_ref().is_some_and(|episode|episode["imdb_id"]==winner["imdb_id"])){
+        return Ok(found);
+    }
     if strict_match_mode() || !selected_is_anime(db_path,broad.selected.as_ref())?{
         return Ok(broad);
     }
     let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy))?;
     strict.reason=format!("{} (anime: strict rules)",strict.reason);
     Ok(strict)
+}
+
+/// "the.mentalist.501.hdtv-lol" is S05E01. The same digits can be a number in
+/// a title or an absolute episode, so this never replaces another work, follows
+/// the strict rules and needs an episode IMDb lists.
+fn diagnose_compact_episode(
+    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+)->Result<Option<Diagnostic>,String>{
+    static COMPACT:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||regex::Regex::new(
+        r"(?i)([a-z0-9)][ ._])([1-9][0-9]?)([0-9]{2})([ ._-]+(?:proper|repack|real|internal|480p|720p|1080p|hdtv|pdtv|dsr|dvdrip|web|bluray|bdrip|xvid|[xh][ .]?26[45]))"
+    ).expect("valid compact season and episode"));
+    let Some(caps)=COMPACT.captures(&req.title)else{return Ok(None)};
+    let (Ok(season),Ok(episode))=(caps[2].parse::<i64>(),caps[3].parse::<i64>())else{return Ok(None)};
+    if (1900..=2100).contains(&(season*100+episode))||episode==0{return Ok(None);}
+    let request=MatchRequest{year:req.year,series:req.series,
+        title:COMPACT.replace(&req.title,"${1}S${2}E${3}${4}").into_owned()};
+    let found=with_strict_match_mode(||diagnose_with_policy_mode(db_path,&request,policy))?;
+    let Some(imdb)=found.selected.as_ref().and_then(|winner|winner["imdb_id"].as_str())else{return Ok(None)};
+    let db=open_db(db_path).map_err(|e|e.to_string())?;
+    let listed=db.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM season_episodes WHERE imdb_id=?1 AND season=?2 AND max_episode>=?3)",
+        rusqlite::params![imdb,season,episode],|row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+    Ok(listed.then_some(found))
 }
 
 /// An identity is anime when it carries AniDB evidence, or when its IMDb
@@ -10485,6 +10514,11 @@ mod tests {
         assert_eq!(episode["imdb_id"],"tt0003333");
         let regular=select("Harbor Lights S01E05 1080p WEB").expect("regular series");
         assert_eq!(regular["imdb_id"],"tt0004444");
+        // "105" is S01E05 only while IMDb lists that episode.
+        let compact=select("harbor.lights.105.hdtv-lol").expect("compact episode");
+        assert_eq!((&compact["imdb_id"],&compact["season"],&compact["episode"]),
+            (&json!("tt0004444"),&json!(1),&json!(5)));
+        assert_ne!(select("harbor.lights.299.hdtv-lol").map(|m|m["season"].clone()),Some(json!(2)));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }

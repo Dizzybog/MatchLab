@@ -2641,6 +2641,81 @@ static CYRILLIC_RESOLUTION_P_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(480|576|720|1080|2160)[рР]")
         .expect("valid Cyrillic p resolution marker")
 });
+/// Season and episode words the generated handlers do not know as a pair.
+/// "Season", "Temporada" and "Saison" have their own handlers.
+macro_rules! foreign_season { () => {
+    "(?:se|staffel|stagione|seizoen|sezon|s[äa]song|sesong|sæson|kausi|сезон)"
+}}
+macro_rules! foreign_episode { () => {
+    "(?:folgen?|episod(?:e|es|io|i)|puntat[ae]|afl(?:evering(?:en)?)?|odcin(?:ek|ki)|avsnitt|afsnit|jakso|b[öo]l[üu]m|серия|серии)"
+}}
+/// "Staffel 2 Folge 3", "2. Staffel Folge 3", "2. Sezon 3. Bölüm".
+static FOREIGN_SEASON_EPISODE_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(concat!(
+    r"(?i)(^|[ ._\-(\[])(?:", foreign_season!(), r"[ ._:-]*([0-9]{1,2})|([0-9]{1,2})[ ._-]*", foreign_season!(),
+    r")[ ._:,/|-]+(?:", foreign_episode!(), r"[ ._:-]*([0-9]{1,4})|([0-9]{1,4})[ ._-]*", foreign_episode!(),
+    r")($|[^[:alnum:]])"
+)).expect("valid foreign season and episode words"));
+/// "Dark Staffel 2" without an episode; a pack such as "Staffel 1-3" keeps its own text.
+static FOREIGN_SEASON_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"(?i)([ ._\-(\[])(?:staffel|stagione|seizoen|s[äa]song|sesong|sæson|kausi)[ ._-]*([0-9]{1,2})($|[ ._]*[^0-9 ._&+~–-]|[ ._]*$)"
+).expect("valid foreign season word"));
+/// "Pt 2" / "Pt. II". Upper-case "PT" is the Portuguese language tag, and
+/// "Pt 5.1" is a number of audio channels.
+static PART_ABBREVIATION_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"([ ._])[Pp]t[ ._]{0,2}([1-9]|I{1,3}|IV|V)($|[^[:alnum:].]|\.(?:[^0-9]|[0-9]{2}|$))"
+).expect("valid part abbreviation"));
+/// Spellings the generated handlers misread, each with its usual form.
+static RELEASE_SPELLINGS: Lazy<Vec<(regex::Regex, &str)>> = Lazy::new(|| [
+    // "1×02"
+    (r"([0-9])×([0-9])", "${1}x${2}"),
+    // "AC3 5.1x2" is two audio tracks, not S01E02.
+    (r"([0-9]\.[0-9])x[0-9]\b", "${1}"),
+    // "S 01"
+    (r"([ ._])S ([0-9]{2})\b", "${1}S${2}"),
+    // "S01 To S03"
+    (r"(?i)\b(S[0-9]{1,2}) to (S[0-9]{1,2})\b", "${1}-${2}"),
+    // "S01.1080.x264": a resolution without its p
+    (r"(?i)([ ._](?:480|720|1080|2160))([ ._](?:x26|h[ .]?26|web|blu|hdtv))", "${1}p${2}"),
+    // "2nd Season 05", "Season 2 01-12"
+    (r"(?i)([ ._])(?:([1-9])(?:st|nd|rd|th)[ ._]season|season[ ._]([0-9]{1,2}))[ ._]+([0-9]{2}|[0-9]{1,3}-[0-9]{2,3})(v[0-9])?([ ._]*(?:$|[\[(]|\.?(?:mkv|mp4|avi)\b|(?:480|540|720|1080|2160)p))",
+        "${1}S${2}${3}E${4}${5}${6}"),
+    // "S01 EP(01-08)", "Season 05 Ep(01-10)"
+    (r"(?i)\b(?:s|season[ ._])([0-9]{1,2})[ ._-]+eps?[ ._]*\(([0-9]{1,3})[ ]?-[ ]?([0-9]{1,3})\)", "S${1}E${2}-${3}"),
+    // "S2E1-4 of 10", "Серии: 5 из 20"
+    (r"(?i)(\bS[0-9]{1,2}E[0-9]{1,3}(?:-E?[0-9]{1,3})?|сери[ия][: ]+[0-9]{1,3}(?:-[0-9]{1,3})?)[ ._]+(?:of|из)[ ._]+(?:[0-9]{1,3}|xx)\b", "${1}"),
+    // Spanish "Tem.1 [Cap.102]"
+    (r"(?i)([ ._-])tem\.[ ]?([0-9]{1,2})\b", "${1}Temporada ${2}"),
+    // "[第05话]", "[857集]", "[12END]", "[01-24完]"
+    // ("[第62集]" stays: the Chinese path rules read that marker themselves.)
+    (r"(?i)[\[【](?:第?([0-9]{1,4}(?:-[0-9]{1,4})?)[ ]?(?:[話话完]|end|fin)|([0-9]{1,4}(?:-[0-9]{1,4})?)集)[\]】]", "[${1}${2}]"),
+    // "★10月新番★": the month a show started
+    (r"★?[0-9]{1,2}月新番★?", ""),
+    // "(Alain Cavalier, 1967)"
+    (r"\([^()0-9]{3,40}(?:, | - | / )((?:19|20)[0-9]{2})\)", "(${1})"),
+    // One pair of brackets around the whole name
+    (r"^\[ ([^\[\]]+) \]$", "${1}"),
+].into_iter().map(|(pattern, with)|
+    (regex::Regex::new(pattern).expect("valid release spelling"), with)).collect());
+fn normalize_release_words(raw: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(raw);
+    for (pattern, replacement) in RELEASE_SPELLINGS.iter().map(|(pattern, with)| (pattern, *with)).chain([
+        (&*FOREIGN_SEASON_EPISODE_RE, "${1}S${2}${3}E${4}${5}${6}"),
+        (&*FOREIGN_SEASON_RE, "${1}S${2}${3}"),
+        (&*PART_ABBREVIATION_RE, "${1}Part${1}${2}${3}"),
+    ]) {
+        if let Cow::Owned(changed) = pattern.replace(&text, replacement) {
+            text = Cow::Owned(changed);
+        }
+    }
+    text
+}
+
+/// "DDP5.1", "TrueHD 7.1", "DTS-HD.MA.5.1": the number after the point is
+/// a subwoofer channel, not absolute episode 1.
+static AUDIO_CHANNEL_PREFIX_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+    r"(?i)(?:^|[^a-z0-9])(?:dd[p+]?a?|e?-?ac-?3|(?:he-?)?aac|dts(?:[ ._-]?(?:hd|es|x))?(?:[ ._-]?(?:hra|ma))?|true-?hd|flac|opus|l?pcm|atmos)[ ._-]*[1-9]$"
+).expect("valid audio channel prefix"));
+
 fn normalize_release_confusables(raw: &str) -> Cow<'_, str> {
     let episode = if raw.contains(['Е', 'е']) {
         CYRILLIC_EPISODE_E_RE.replace_all(raw, "${1}E")
@@ -2713,6 +2788,15 @@ fn patch_multilingual_coordinates(
         {
             set_title_from_release_prefix(raw, marker.start(), translate_languages, result)?;
         }
+    }
+    // "第二季 第3集": an episode directly after its season belongs to it.
+    static CJK_SEASON_EPISODE_RE: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(
+        "季[ ._]*第[ ]*([0-9]{1,4})[ ]*[集話话]").expect("valid CJK season and episode"));
+    if let Some(caps) = CJK_SEASON_EPISODE_RE.captures(raw)
+        && let Ok(episode) = caps[1].parse::<i64>()
+        && result.get("episodes").and_then(Value::as_array).is_none_or(Vec::is_empty)
+    {
+        result.insert("episodes".into(), json!([episode]));
     }
     if raw.contains("сезон") || raw.contains("Сезон") {
         for caps in RUSSIAN_SEASON_EPISODE_RE.captures_iter(raw) {
@@ -3013,6 +3097,7 @@ fn unmarked_single_anime_episode_candidate(
     }
     let name = prefix.as_str().trim_end_matches([' ', '.', '_', '-']);
     if name.is_empty() || name.chars().filter(|c| c.is_alphabetic()).count() < 4
+        || (episode <= 2 && AUDIO_CHANNEL_PREFIX_RE.is_match(name))
         || name.split_whitespace().next_back().is_some_and(|w|
             ["season","seasons","vol","volume","part","parts","chapter",
              "chap","disc","disk","cd","film","movie","year","episode",
@@ -3379,6 +3464,14 @@ fn parse_path_component(raw: &str, translate_languages: bool) -> Result<Map<Stri
             result.remove("title");
         }
     }
+    // "(DivX ITA) Dark S02E03": a leading tag hid the title behind it.
+    if result.get("title").and_then(Value::as_str).is_none_or(str::is_empty)
+        && let Some((_,content))=raw.trim_start().strip_prefix('(')
+            .and_then(|rest|rest.split_once(')'))
+        && let Some(title)=engine_parse(content,translate_languages)?.remove("title")
+    {
+        result.insert("title".into(),title);
+    }
     if !result.contains_key("extension") && raw.contains('.')
         && let Some(caps)=SOURCE_EXTENSION_RE.captures(raw)
         && let Some(extension)=caps.get(1)
@@ -3434,7 +3527,9 @@ fn parse_path_component(raw: &str, translate_languages: bool) -> Result<Map<Stri
         } else if let Some(candidate)=fansub_season_dash_episode_candidate(raw,translate_languages)? {
             // "3 - 08" in this release form is not an absolute batch.
             result.insert("anime_season_episode_candidate".into(),candidate);
-        } else if let Some(candidate)=unmarked_anime_episode_candidate(raw,translate_languages)? {
+        } else if !S_E_COORDS_RE.is_match(raw).map_err(|e|ParseError::Regex(e.to_string()))?
+            // "S02E03.Unit.10-100": the marked episode wins over a loose range.
+            && let Some(candidate)=unmarked_anime_episode_candidate(raw,translate_languages)? {
             // A literal S2 before a bracketed anime batch is explicit season
             // metadata, even though 01-12 remains an *unverified absolute*
             // episode range. Do not guess IMDb episodes from this marker.
@@ -3711,8 +3806,15 @@ pub fn generic_path_title(title:&str)->bool{
     {
         return true;
     }
+    // "Dark/Season 2": a work named "Season 2" must not replace the show.
+    if ["season ","staffel ","saison ","temporada ","stagione "].iter().any(|prefix|
+        lowercase.strip_prefix(prefix).is_some_and(|digits|
+            !digits.is_empty() && digits.bytes().all(|byte|byte.is_ascii_digit())))
+    {
+        return true;
+    }
     lowercase.is_empty()||[
-        "episode","ep","season","seasons","season 1","series",
+        "episode","ep","season","seasons","series",
         "shows","tv","tv shows","movies","films","media","videos",
         "downloads","download","archive","library","complete",
         "extras","special","specials","ova","oav","oad","omake","ncop","nced",
@@ -3939,7 +4041,9 @@ pub fn parse_title(
 ) -> Result<Map<String, Value>, ParseError> {
     let untagged=strip_social_hashtags(raw_title);
     let date_normalized=normalize_slash_dates(&untagged);
-    let raw_title=date_normalized.as_ref();
+    // Before the path split: "Сезон: 2 / Серии: 1-8" is one coordinate.
+    let worded=normalize_release_words(&date_normalized);
+    let raw_title=worded.as_ref();
     let components=split_release_path(raw_title);
     let bluray_stream_folder=bluray_stream_folder_index(&components);
     let mut merged=Map::new();
