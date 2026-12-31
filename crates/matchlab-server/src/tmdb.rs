@@ -146,49 +146,57 @@ pub fn learn(metadata:&Path,search:Search)->bool{
     if open_table(metadata).and_then(|db|asked(&db,&search.key())).unwrap_or(true){return false;}
     static WORKERS:std::sync::Once=std::sync::Once::new();
     WORKERS.call_once(||for worker in 0..SEARCHES_AT_ONCE{
-        // One worker at most reads for the idle time, so a new search finds the others free.
+        // Only one reads the rest, so a new search finds the others free.
         std::thread::spawn(move||loop{answer_next(token,worker==0)});
     });
     let mut open=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner());
     // The files of one torrent ask for the same title: one search answers them all.
     if open.get_or_insert_default().insert(search.clone()){
         let mut line=lock_line();
-        if line.0.len()>=MAX_WAITING{
+        if line.searches.len()>=MAX_WAITING{
             open.get_or_insert_default().remove(&search);
             return false;
         }
-        line.0.push_back((metadata.to_owned(),search.clone()));
+        line.searches.push_back((metadata.to_owned(),search.clone()));
         LINE.1.notify_all();
     }
     let (_open,wait)=OPEN.1.wait_timeout_while(open,MAX_WAIT,
         |open|open.as_ref().is_some_and(|open|open.contains(&search))).unwrap_or_else(|poison|poison.into_inner());
     !wait.timed_out()
 }
-type Waiting=(VecDeque<(PathBuf,Search)>,VecDeque<(PathBuf,Found)>);
-/// Searches a match waits for, and works to read when there are none.
-static LINE:(Mutex<Waiting>,Condvar)=(Mutex::new((VecDeque::new(),VecDeque::new())),Condvar::new());
-fn lock_line()->std::sync::MutexGuard<'static,Waiting>{LINE.0.lock().unwrap_or_else(|poison|poison.into_inner())}
+struct Line{
+    /// Searches a match waits for, and how many of them are being answered.
+    searches:VecDeque<(PathBuf,Search)>,answering:usize,
+    /// Works to read when there are none, so they never use up a search's requests.
+    rest:VecDeque<(PathBuf,Found)>,
+}
+static LINE:(Mutex<Line>,Condvar)=(Mutex::new(Line{searches:VecDeque::new(),answering:0,rest:VecDeque::new()}),Condvar::new());
+fn lock_line()->std::sync::MutexGuard<'static,Line>{LINE.0.lock().unwrap_or_else(|poison|poison.into_inner())}
 fn answer_next(token:&str,reads_rest:bool){
-    let mut line=LINE.1.wait_while(lock_line(),|line|line.0.is_empty()&&!(reads_rest&&!line.1.is_empty()))
+    let mut line=LINE.1.wait_while(lock_line(),|line|line.searches.is_empty()
+        &&!(reads_rest&&line.answering==0&&!line.rest.is_empty()))
         .unwrap_or_else(|poison|poison.into_inner());
-    let search=line.0.pop_front();
-    let rest=if search.is_none(){line.1.pop_front()}else{None};
+    let search=line.searches.pop_front();
+    let rest=if search.is_none(){line.rest.pop_front()}else{line.answering+=1;None};
     drop(line);
     // A panic must not leave the search open, nor end the worker.
     let done=std::panic::catch_unwind(||->Result<(),String>{match (&search,&rest){
         (Some((metadata,search)),_)=>{
             let others=answer(token,metadata,search)?;
             let mut line=lock_line();
-            line.1.extend(others.into_iter().map(|result|(metadata.clone(),result)));
-            line.1.truncate(MAX_REST);
-            LINE.1.notify_all();
+            line.rest.extend(others.into_iter().map(|result|(metadata.clone(),result)));
+            line.rest.truncate(MAX_REST);
             Ok(())
         }
         (_,Some((metadata,result)))=>read(token,metadata,None,std::slice::from_ref(result)),
         _=>Ok(()),
     }});
     if let Ok(Err(error))=done{tracing::debug!(%error,"TMDB works not stored");}
-    if let Some((_,search))=&search{close(search);}
+    if let Some((_,search))=&search{
+        lock_line().answering-=1;
+        LINE.1.notify_all();
+        close(search);
+    }
 }
 fn close(search:&Search){
     if let Some(open)=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner()).as_mut(){open.remove(search);}
