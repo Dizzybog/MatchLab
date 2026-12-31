@@ -7,7 +7,7 @@ use crate::{airdate::now,imdb_matcher::{clean_title,strict_year_matches},metadat
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::Value;
 use std::{collections::{HashSet,VecDeque},path::{Path,PathBuf},
-    sync::{Condvar,Mutex,OnceLock,mpsc::{SyncSender,sync_channel}},time::{Duration,Instant}};
+    sync::{Condvar,Mutex,OnceLock},time::{Duration,Instant}};
 
 const BASE:&str="https://api.themoviedb.org/3";
 /// How long TMDB is left alone after a failure, so an outage or a rate limit
@@ -19,6 +19,9 @@ const DEFAULT_RATE_LIMIT:u32=8;
 const MAX_WAITING:usize=1000;
 /// Works in line that no match waits for; the ones beyond this are not read.
 const MAX_REST:usize=20_000;
+/// Enough to use up the highest rate limit when TMDB takes its usual 0.1 s to answer.
+const SEARCHES_AT_ONCE:usize=4;
+const WORKS_AT_ONCE:usize=5;
 /// How long a match waits for its search. StremThru gives a match 10 seconds.
 const MAX_WAIT:Duration=Duration::from_secs(5);
 /// A search is not repeated, and a work's seasons count as current, this long.
@@ -139,45 +142,61 @@ static OPEN:(Mutex<Option<HashSet<Search>>>,Condvar)=(Mutex::new(None),Condvar::
 /// `MAX_WAIT`; a longer search still ends in the table for the next time. False
 /// when the title was asked in the last seven days or the wait was too short.
 pub fn learn(metadata:&Path,search:Search)->bool{
-    static QUEUE:OnceLock<SyncSender<(PathBuf,Search)>>=OnceLock::new();
     let Some(token)=TOKEN.get()else{return false};
     if open_table(metadata).and_then(|db|asked(&db,&search.key())).unwrap_or(true){return false;}
-    let queue=QUEUE.get_or_init(||{
-        let (sender,receiver)=sync_channel::<(PathBuf,Search)>(MAX_WAITING);
-        // shortcut: one worker, so searches end one by one; add workers if TMDB
-        // answers too slowly to use up a high rate limit.
-        std::thread::spawn(move||{
-            let mut rest=VecDeque::<(PathBuf,Found)>::new();
-            while let Some(job)=receiver.try_recv().ok().map(Ok).or_else(||rest.pop_front().map(Err))
-                .or_else(||receiver.recv().ok().map(Ok)){
-                // A panic must not leave the search open, nor end the worker.
-                let done=std::panic::catch_unwind(||match &job{
-                    Ok((metadata,search))=>answer(token,metadata,search),
-                    Err((metadata,result))=>read(token,metadata,None,std::slice::from_ref(result)).map(|()|Vec::new()),
-                });
-                match done{
-                    Ok(Err(error))=>tracing::debug!(%error,"TMDB works not stored"),
-                    Ok(Ok(others))=>if let Ok((metadata,_))=&job{
-                        rest.extend(others.into_iter().map(|result|(metadata.clone(),result)));
-                        rest.truncate(MAX_REST);
-                    },
-                    Err(_)=>{}
-                }
-                if let Ok((_,search))=&job{close(search);}
-            }
-        });
-        sender
+    static WORKERS:std::sync::Once=std::sync::Once::new();
+    WORKERS.call_once(||for worker in 0..SEARCHES_AT_ONCE{
+        // Only one reads the rest, so a new search finds the others free.
+        std::thread::spawn(move||loop{answer_next(token,worker==0)});
     });
     let mut open=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner());
     // The files of one torrent ask for the same title: one search answers them all.
-    if open.get_or_insert_default().insert(search.clone())
-        &&queue.try_send((metadata.to_owned(),search.clone())).is_err(){
-        open.get_or_insert_default().remove(&search);
-        return false;
+    if open.get_or_insert_default().insert(search.clone()){
+        let mut line=lock_line();
+        if line.searches.len()>=MAX_WAITING{
+            open.get_or_insert_default().remove(&search);
+            return false;
+        }
+        line.searches.push_back((metadata.to_owned(),search.clone()));
+        LINE.1.notify_all();
     }
     let (_open,wait)=OPEN.1.wait_timeout_while(open,MAX_WAIT,
         |open|open.as_ref().is_some_and(|open|open.contains(&search))).unwrap_or_else(|poison|poison.into_inner());
     !wait.timed_out()
+}
+struct Line{
+    /// Searches a match waits for, and how many of them are being answered.
+    searches:VecDeque<(PathBuf,Search)>,answering:usize,
+    /// Works to read when there are none, so they never use up a search's requests.
+    rest:VecDeque<(PathBuf,Found)>,
+}
+static LINE:(Mutex<Line>,Condvar)=(Mutex::new(Line{searches:VecDeque::new(),answering:0,rest:VecDeque::new()}),Condvar::new());
+fn lock_line()->std::sync::MutexGuard<'static,Line>{LINE.0.lock().unwrap_or_else(|poison|poison.into_inner())}
+fn answer_next(token:&str,reads_rest:bool){
+    let mut line=LINE.1.wait_while(lock_line(),|line|line.searches.is_empty()
+        &&!(reads_rest&&line.answering==0&&!line.rest.is_empty()))
+        .unwrap_or_else(|poison|poison.into_inner());
+    let search=line.searches.pop_front();
+    let rest=if search.is_none(){line.rest.pop_front()}else{line.answering+=1;None};
+    drop(line);
+    // A panic must not leave the search open, nor end the worker.
+    let done=std::panic::catch_unwind(||->Result<(),String>{match (&search,&rest){
+        (Some((metadata,search)),_)=>{
+            let others=answer(token,metadata,search)?;
+            let mut line=lock_line();
+            line.rest.extend(others.into_iter().map(|result|(metadata.clone(),result)));
+            line.rest.truncate(MAX_REST);
+            Ok(())
+        }
+        (_,Some((metadata,result)))=>read(token,metadata,None,std::slice::from_ref(result)),
+        _=>Ok(()),
+    }});
+    if let Ok(Err(error))=done{tracing::debug!(%error,"TMDB works not stored");}
+    if let Some((_,search))=&search{
+        lock_line().answering-=1;
+        LINE.1.notify_all();
+        close(search);
+    }
 }
 fn close(search:&Search){
     if let Some(open)=OPEN.0.lock().unwrap_or_else(|poison|poison.into_inner()).as_mut(){open.remove(search);}
@@ -194,8 +213,16 @@ fn answer(token:&str,metadata:&Path,search:&Search)->Result<Vec<Found>,String>{
     Ok(later)
 }
 fn read(token:&str,metadata:&Path,search:Option<&Search>,results:&[Found])->Result<(),String>{
-    let works=unless_paused(||results.iter()
-        .filter_map(|result|work(result,|path,query|get(token,path,query)).transpose()).collect::<Result<Vec<_>,_>>())?;
+    let works=unless_paused(||{
+        let mut works=Vec::new();
+        for some in results.chunks(WORKS_AT_ONCE){
+            works.extend(std::thread::scope(|scope|some.iter()
+                .map(|result|scope.spawn(||work(result,|path,query|get(token,path,query)))).collect::<Vec<_>>()
+                .into_iter().map(|one|one.join().unwrap_or_else(|_|Err("TMDB answer not read".into())))
+                .collect::<Result<Vec<_>,_>>())?.into_iter().flatten());
+        }
+        Ok(works)
+    })?;
     open_table(metadata).and_then(|mut db|store(&mut db,search.map(Search::key).as_deref(),&works))
         .map_err(|e|e.to_string())
 }
@@ -252,11 +279,13 @@ fn unless_paused<T>(ask:impl FnOnce()->Result<T,String>)->Result<T,String>{
     })
 }
 
-/// Puts the caller in line for the next free request time and returns it.
-fn next_request(line:&Mutex<Option<Instant>>,now:Instant,limit:u32)->Instant{
-    let mut last=line.lock().unwrap_or_else(|poison|poison.into_inner());
-    let turn=last.map_or(now,|last|now.max(last+Duration::from_secs(1)/limit));
-    *last=Some(turn);
+/// Puts the caller in line and returns when it may ask: at once while fewer than
+/// `limit` requests started in the last second.
+fn next_request(line:&Mutex<VecDeque<Instant>>,now:Instant,limit:u32)->Instant{
+    let mut line=line.lock().unwrap_or_else(|poison|poison.into_inner());
+    let full=line.len()>=limit as usize;
+    let turn=if full{line.pop_front().map_or(now,|first|now.max(first+Duration::from_secs(1)))}else{now};
+    line.push_back(turn);
     turn
 }
 
@@ -265,7 +294,7 @@ fn get(token:&str,path:&str,query:&[(&str,&str)])->Result<Value,String>{
     let client=CLIENT.get_or_init(||reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10)).user_agent("MatchLab")
         .build().expect("valid TMDB client"));
-    static LINE:Mutex<Option<Instant>>=Mutex::new(None);
+    static LINE:Mutex<VecDeque<Instant>>=Mutex::new(VecDeque::new());
     let now=Instant::now();
     let limit=RATE_LIMIT.get().copied().unwrap_or(DEFAULT_RATE_LIMIT);
     std::thread::sleep(next_request(&LINE,now,limit)-now);
@@ -466,14 +495,13 @@ mod tests{
     }
 
     #[test]
-    fn requests_are_spread_to_the_rate_limit(){
-        let (line,now)=(Mutex::new(None),Instant::now());
-        let waits=(0..9).map(|_|(next_request(&line,now,8)-now).as_millis()).collect::<Vec<_>>();
-        assert_eq!(waits,[0,125,250,375,500,625,750,875,1000]);
+    fn a_second_never_holds_more_requests_than_the_limit(){
+        let (line,now)=(Mutex::new(VecDeque::new()),Instant::now());
+        let waits=(0..17).map(|_|(next_request(&line,now,8)-now).as_secs()).collect::<Vec<_>>();
+        assert_eq!(waits,[vec![0;8],vec![1;8],vec![2]].concat());
         // An idle line does not make the next request wait.
         let later=now+Duration::from_secs(9);
         assert_eq!(next_request(&line,later,8),later);
-        assert_eq!(next_request(&line,later,20)-later,Duration::from_millis(50));
         assert_eq!([None,Some(""),Some(" 20 ")].map(parse_rate_limit),[Ok(8),Ok(8),Ok(20)]);
         for invalid in ["0","41","-1","fast"]{assert!(parse_rate_limit(Some(invalid)).is_err());}
     }

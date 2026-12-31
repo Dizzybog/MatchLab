@@ -84,7 +84,7 @@ metadata with titles and works from TMDB. Without it, MatchLab never contacts TM
   forbid machine learning with its data.
 - **Waiting:** a search takes one request and one more for each work, at most eight
   a second for the whole server (`MATCHLAB_TMDB_RATE_LIMIT`, 1–40). Works
-  that visibly have the title are read first; the others follow when no match waits.
+  that visibly have the title are read first, several at once; the others follow when no match waits.
   It runs in the background, and a match waits at most five seconds for it without holding a match
   slot. After that the answer is what IMDb gave, and the works are in the table for the
   next time. Up to 1,000 titles wait in line; it is lost at a restart. After a
