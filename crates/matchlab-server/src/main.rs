@@ -49,11 +49,8 @@ use tokio::sync::Semaphore;
 
 static STRICT_MATCH_MODE:OnceLock<bool>=OnceLock::new();
 fn strict_match_mode()->bool{
-    // Runtime sets this before accepting requests. Production fails closed
-    // with exact-only matching if accessed before initialization. Standalone
-    // unit fixtures retain legacy discovery until they explicitly test strict.
     if let Some(forced)=STRICT_OVERRIDE.with(std::cell::Cell::get){return forced;}
-    STRICT_MATCH_MODE.get().copied().unwrap_or(!cfg!(test))
+    STRICT_MATCH_MODE.get().copied().unwrap_or(false)
 }
 thread_local!{
     // Set only for the duration of with_strict_match_mode on this thread.
@@ -69,12 +66,12 @@ fn with_strict_match_mode<T>(f:impl FnOnce()->T)->T{
     let _restore=Restore(STRICT_OVERRIDE.with(|mode|mode.replace(Some(true))));
     f()
 }
-/// `true` is always strict, `auto` only for names without a season, year or
+/// `true` is always strict, `auto` (the default) only for names without a season, year or
 /// quality; `false` is what `auto` was called before.
 fn parse_strict_match_mode(raw:Option<&str>)->Result<bool,String>{
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(){
-        None|Some("true"|"1"|"on"|"yes")=>Ok(true),
-        Some("auto"|"false"|"0"|"off"|"no")=>Ok(false),
+        Some("true"|"1"|"on"|"yes")=>Ok(true),
+        None|Some("auto"|"false"|"0"|"off"|"no")=>Ok(false),
         Some(other)=>Err(format!(
             "MATCHLAB_STRICT_MODE must be true or auto (got {other:?})")),
     }
@@ -5136,8 +5133,8 @@ mod tests {
             scoped_match_generation(key,true));
     }
     #[test]
-    fn strict_mode_defaults_to_exact_only_and_rejects_invalid_configuration(){
-        assert_eq!(parse_strict_match_mode(None),Ok(true));
+    fn strict_mode_defaults_to_auto_and_rejects_invalid_configuration(){
+        assert_eq!(parse_strict_match_mode(None),Ok(false));
         for value in ["true","TRUE","1","on","yes"," true "]{
             assert_eq!(parse_strict_match_mode(Some(value)),Ok(true),"{value}");
         }

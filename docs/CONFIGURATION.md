@@ -7,7 +7,7 @@
 | `MATCHLAB_DB` | `/data/metadata.sqlite3` | Local metadata database |
 | `MATCHLAB_HISTORY_DB` | `/data/history.sqlite3` | Request history, statistics and the ML observation queue |
 | `MATCHLAB_HOST` | `0.0.0.0:8765` in Docker | API listener |
-| `MATCHLAB_STRICT_MODE` | `auto` in Compose, `true` when unset | `auto` or `true`, see [strict mode](MATCHING_RULES.md#strict-mode). `false`, the old name of `auto`, still works |
+| `MATCHLAB_STRICT_MODE` | `auto` | `auto` or `true`, see [strict mode](MATCHING_RULES.md#strict-mode). `false`, the old name of `auto`, still works |
 | `MATCHLAB_METADATA_REFRESH_HOURS` | `168` | Metadata refresh interval, 1–720 |
 | `MATCHLAB_MAX_CONCURRENT_MATCHES` | `4` | Maximum concurrent matches, 1–64 (`compose.yaml` uses 2) |
 | `MATCHLAB_TMDB_TOKEN` | Unset | TMDB API Read Access Token. When set, titles without an exact match are [looked up at TMDB and kept as extra match candidates](MATCHING_RULES.md#tmdb-title-search-optional), and TMDB's [episode dates](API.md#airdate-matching-no-api-key) place releases with a date and no episode |

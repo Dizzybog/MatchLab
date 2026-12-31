@@ -21,7 +21,6 @@ services:
     environment:
       MATCHLAB_DB: /data/metadata.sqlite3
       MATCHLAB_HOST: 0.0.0.0:8765
-      MATCHLAB_STRICT_MODE: auto
     ports:
       - "127.0.0.1:8765:8765"
     volumes:

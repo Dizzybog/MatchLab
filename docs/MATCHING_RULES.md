@@ -11,8 +11,8 @@ How MatchLab decides whether a parsed release matches an IMDb or AniDB identity.
 
 | Value | Behavior |
 | --- | --- |
-| `auto` | Broad or strict, depending on what the release name holds (below). Set in the bundled `compose.yaml` |
-| `true` | Always strict. Also used when the variable is not set |
+| `auto` | Broad or strict, depending on what the release name holds (below). The default |
+| `true` | Always strict |
 
 `false` is the old name of `auto` and still works. Restart MatchLab after a change.
 
