@@ -228,9 +228,8 @@ fn scan(history:&Path,metadata:&Path,local:&mut Connection,
         // canonical parser values as model training positives.
         let mut flags=crate::field_audit::audit(
             &title,&base,&details["selected"]);
-        // Dashboard exploratory diagnostics intentionally use weaker
-        // matching gates. Only strict public /match (and strict /debug/match)
-        // selections can act as title-boundary supervisory evidence.
+        // Older history also holds dashboard diagnostics made with weaker
+        // rules; only /match results are title-boundary evidence.
         let title_observation=if details["ml_source_policy"]=="public_api"{
             crate::title_learning::observe(
                 &tx,&title,&base,&details["selected"],&mut title_evidence)?

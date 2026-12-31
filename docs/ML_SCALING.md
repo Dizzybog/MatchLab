@@ -20,7 +20,7 @@ environment:
 | --- | ---: | --- |
 | Training evidence | 50% | Verified observations, FTRL state, candidate rules, archives |
 | Versioned result cache | 30% | Separate SQLite cache; stale results reparse/rematch |
-| Training queue and history | 20% | Durable unprocessed observations and 1,000-row UI history |
+| Training queue and history | 20% | Durable unprocessed observations and UI history (500 rows per status) |
 
 Each disk allocation is represented internally in **bytes**, not rounded
 up to a full GiB, so even a 1 GiB total budget splits correctly.
@@ -31,7 +31,7 @@ scanning a potentially million-row queue on every insert. Older observations
 are dropped first when over budget, **never a public parsing/matching response**.
 
 **Important:** These are best-effort **application budgets**, not strict
-filesystem quotas. SQLite WAL files, indices, checkpointing, the 1,000-row
+filesystem quotas. SQLite WAL files, indices, checkpointing, the
 dashboard history, and independent IMDb/AniDB metadata may require additional
 disk space. The cache is an accelerator; it can stop accepting writes if full.
 Verified active rules and their archives are not sacrificed to hit a byte

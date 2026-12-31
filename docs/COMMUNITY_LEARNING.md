@@ -176,7 +176,7 @@ derives up to 500,000 training observations, 500,000 cached entries and
 900,000 pending queue items. These are ceilings, not guaranteed retained rows;
 real SQLite disk usage can reduce them. See [ML scaling](ML_SCALING.md).
 
-The model, verified evidence and active rules persist in `/data/local-learning.sqlite3`. A separate bounded durable queue in `/data/history.sqlite3` stores post-match observations, independently of the dashboard's 1,000 detailed rows. Cached parse/match results are stored in `/data/ml-result-cache.sqlite3` (configurable with `MATCHLAB_ML_CACHE_STATE_FILE`), **not** alongside ML training writes. Old cache rows in the previous learning SQLite file are not migrated and never used as labels; it is safe to let the bounded cache rebuild. The worker publishes new compiled rules without restarting the server.
+The model, verified evidence and active rules persist in `/data/local-learning.sqlite3`. A separate bounded durable queue in `/data/history.sqlite3` stores post-match observations, independently of the dashboard's detailed rows (500 per status). Cached parse/match results are stored in `/data/ml-result-cache.sqlite3` (configurable with `MATCHLAB_ML_CACHE_STATE_FILE`), **not** alongside ML training writes. Old cache rows in the previous learning SQLite file are not migrated and never used as labels; it is safe to let the bounded cache rebuild. The worker publishes new compiled rules without restarting the server.
 
 `GET /api/ml/status` provides counts, model diagnostics and active rule summaries, without publishing original release names.
 
@@ -192,7 +192,7 @@ Previously archived rules remain in `ml_shared_rule_archive` for review and shar
 
 When local learning is active, MatchLab logs each currently active custom regex on startup and logs each new, modified or retired regex during operation. The `custom ML regex inventory` event includes `active_custom_rules`, `field_rules_in_database`, `anime_rules_in_database`, `tv_rule_families`, `compiled_regex_patterns`, and `archived_custom_rules_in_database`. Only rule identifiers and regex patterns are logged, never original torrent filenames or the private training dataset. Set `RUST_LOG=matchlab_server=info` to display these events.
 
-The history writer reuses one SQLite connection and commits up to 64 history events together while keeping 14-day minute statistics and 1,000 raw history records. The ML observation queue persists separately from these 1,000 raw history records and is consumed in bounded batches using an atomic training cursor, idempotent retry and exponential backoff. Optional cached results use a separate bounded, asynchronous SQLite writer rather than a write connection per public request; cache saturation skips cache storage but does not drop the matching result. Check `/api/ml/status` for the number of cache events skipped. A temporarily busy learning database cannot be allowed to interrupt public matching.
+The history writer reuses one SQLite connection and commits up to 64 history events together while keeping 14-day minute statistics and the latest 500 raw history records per status. The ML observation queue persists separately from these records and is consumed in bounded batches using an atomic training cursor, idempotent retry and exponential backoff. Optional cached results use a separate bounded, asynchronous SQLite writer rather than a write connection per public request; cache saturation skips cache storage but does not drop the matching result. Check `/api/ml/status` for the number of cache events skipped. A temporarily busy learning database cannot be allowed to interrupt public matching.
 
 ### Cache and upgrades
 
@@ -214,9 +214,9 @@ advancing the committed cursor. Normal work never waits for ML writer locks. The
 ### Parser-versus-matcher title evidence
 
 The opt-in learner also audits the canonical parser title against the exact
-IMDb alias chosen by the strict public matcher. The alias must independently
+IMDb alias chosen by the matcher. The alias must independently
 cover all original source-title words before a recognized technical boundary;
-translated aliases, exploratory dashboard matches and ambiguous spans are
+translated aliases, older dashboard diagnostics and ambiguous spans are
 excluded. At least 12 unique examples spanning four IMDb identities can
 suggest a fixed-vocabulary title-boundary regex. It is **review-only**: it
 cannot be executed automatically and the GitHub intake reconstructs and

@@ -10,16 +10,16 @@ The checked-in `crates/matchlab-parser/src/generated/handlers.json` contains:
 
 | Mechanism | Count | Why it matters |
 |---|---:|---|
-| Total handlers | 458 | Exact ordered processing pipeline |
+| Total handlers | 465 | Exact ordered processing pipeline |
 | Regex handlers | 456 | Eligible for native regex candidates |
 | Function handlers | 9 | Not safely editable as regex; may be affected indirectly |
 | Distinct output field families | 48 | All are visible to the field-general model |
-| Handlers that remove matched text | 253 | Can modify downstream matching and the final title |
-| Handlers that short-circuit on a present field | 286 | Low-priority additions cannot correct a wrong value |
+| Handlers that remove matched text | 260 | Can modify downstream matching and the final title |
+| Handlers that short-circuit on a present field | 293 | Low-priority additions cannot correct a wrong value |
 
-The largest native regex families include languages (126), episodes (39),
+The largest native regex families include languages (126), episodes (38),
 network (36), quality (33), seasons (28), complete (19), resolution (15),
-audio (14), extras (10), and edition (11). Counts above exclude each
+date (15), audio (14), trash (13), edition (11), and extras (10). Counts above exclude each
 family's function handlers and can change when the generated catalogue
 is updated; the ML status endpoint derives counts from the current source.
 

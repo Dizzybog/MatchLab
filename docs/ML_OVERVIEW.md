@@ -31,7 +31,7 @@ lifecycle and remaining limitations.
 IMDb may store translated aliases, different anime-part names, or competing
 works. MatchLab trains on title-boundary discrepancies only when the
 selected alias exactly covers the independently extracted source-title span
-from a strict public match. Repeated observations do not increase evidence
+from a match. Repeated observations do not increase evidence
 counts, and at least 12
 examples from four IMDb works before suggesting a bounded, generic
 title-boundary regex. Such proposals are **review-only** and never change the

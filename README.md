@@ -6,7 +6,7 @@ For example, `Breaking.Bad.S02E03.1080p.WEB-DL` is parsed as a series title, sea
 
 - Written in Rust, with **Tantivy** for title search and **SQLite** for metadata
 - HTTP API and web dashboard
-- Strict matching by default: no guessing when metadata is missing or ambiguous
+- Strict matching when the release name gives little to go on, broader title search when it names a season, year or quality
 - Optional local machine learning that improves the parser over time
 
 ## Quick start
@@ -21,6 +21,7 @@ services:
     environment:
       MATCHLAB_DB: /data/metadata.sqlite3
       MATCHLAB_HOST: 0.0.0.0:8765
+      MATCHLAB_STRICT_MODE: auto
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
