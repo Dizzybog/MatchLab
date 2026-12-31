@@ -1,7 +1,7 @@
 //! Keyless Cinemeta airdate lookup, adapted from Comet's episode index approach.
 //! With a TMDB token, TMDB's dates lead and Cinemeta fills in the missing ones.
 //! The cache is separate from the atomically replaced IMDb metadata database.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::{collections::HashSet,io::Read,path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH,Duration}};
 
@@ -173,7 +173,8 @@ fn save(db:&mut Connection,source:&str,table:&str,id:&str,answer:Answer)->rusqli
             (Vec::new(),FAILED_TTL)
         }
     };
-    let tx=db.transaction()?;
+    // Reading before writing: a deferred transaction fails at once when another match saves meanwhile.
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if table=="episode_airdate_refresh"&&!rows.is_empty(){
         tx.execute("DELETE FROM episode_airdates WHERE imdb_id=?1",[id])?;
         tx.execute("DELETE FROM cinemeta_refresh WHERE imdb_id=?1",[id])?;
@@ -188,10 +189,10 @@ fn save(db:&mut Connection,source:&str,table:&str,id:&str,answer:Answer)->rusqli
     }
     tx.execute(&format!("INSERT OR REPLACE INTO {table} VALUES(?1,?2)"),params![id,now()-TTL+ttl])?;
     // TMDB's terms limit how long its data may be kept.
-    tx.execute_batch(&format!("DELETE FROM episode_airdate_refresh WHERE refreshed_at<={};
-        DELETE FROM episode_airdates WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);
-        DELETE FROM cinemeta_refresh WHERE imdb_id NOT IN (SELECT imdb_id FROM episode_airdate_refresh);",
-        now()-crate::tmdb::KEEP_SECONDS))?;
+    for table in ["episode_airdates","cinemeta_refresh","episode_airdate_refresh"]{
+        tx.execute(&format!("DELETE FROM {table} WHERE imdb_id IN
+            (SELECT imdb_id FROM episode_airdate_refresh WHERE refreshed_at<=?1)"),[now()-crate::tmdb::KEEP_SECONDS])?;
+    }
     tx.commit()
 }
 
@@ -233,6 +234,24 @@ mod tests{
         // Without TMDB Cinemeta leads.
         assert_eq!(resolve_with(&mut db,"tt4","2022-01-25",None,cinemeta).unwrap(),Some((27,46,"2022-01-25".into())));
         drop(db);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn matches_save_episode_dates_at_the_same_time(){
+        let folder=std::env::temp_dir().join(format!("matchlab-airdate-writers-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("metadata.sqlite3");
+        drop(open_cache(&path).unwrap());
+        std::thread::scope(|scope|for writer in 0..4{
+            let path=&path;
+            scope.spawn(move||{
+                let mut db=open_cache(path).unwrap();
+                for series in 0..15{
+                    let rows=(1..200).map(|episode|(format!("2022-01-{:02}",episode%28+1),1,episode)).collect();
+                    save(&mut db,"Cinemeta","cinemeta_refresh",&format!("tt{writer}{series}"),Ok(rows)).unwrap();
+                }
+            });
+        });
         std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
