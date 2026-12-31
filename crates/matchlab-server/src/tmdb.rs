@@ -66,7 +66,8 @@ fn open_table(metadata:&Path)->rusqlite::Result<Connection>{
     let db=Connection::open(table_path(metadata))?;
     db.busy_timeout(Duration::from_secs(3))?;
     // Matching reads while a search is stored.
-    db.execute_batch("PRAGMA journal_mode=WAL;
+    // Without a disk sync for each search: TMDB can be asked again.
+    db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS works(imdb_id TEXT PRIMARY KEY,series INTEGER NOT NULL,
             year INTEGER NOT NULL,max_season INTEGER NOT NULL,fetched_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS titles(imdb_id TEXT NOT NULL,title TEXT NOT NULL,clean_title TEXT NOT NULL,
@@ -223,6 +224,9 @@ fn read(token:&str,metadata:&Path,search:Option<&Search>,results:&[Found])->Resu
         }
         Ok(works)
     })?;
+    // One at a time: SQLite lets a waiting writer fail, which would lose its works.
+    static WRITING:Mutex<()>=Mutex::new(());
+    let _writing=WRITING.lock().unwrap_or_else(|poison|poison.into_inner());
     open_table(metadata).and_then(|mut db|store(&mut db,search.map(Search::key).as_deref(),&works))
         .map_err(|e|e.to_string())
 }
@@ -255,9 +259,10 @@ fn store(db:&mut Connection,query:Option<&str>,works:&[Work])->rusqlite::Result<
     }
     if let Some(query)=query{tx.execute("INSERT OR REPLACE INTO searches VALUES(?1,?2)",params![query,now])?;}
     tx.execute("DELETE FROM searches WHERE asked_at<=?1",[now-FRESH_SECONDS])?;
-    tx.execute("DELETE FROM works WHERE fetched_at<=?1",[now-KEEP_SECONDS])?;
-    for table in ["titles","seasons"]{
-        tx.execute(&format!("DELETE FROM {table} WHERE imdb_id NOT IN (SELECT imdb_id FROM works)"),[])?;
+    // Only the old works' rows: looking through all titles takes long in a large table.
+    for table in ["titles","seasons","works"]{
+        tx.execute(&format!("DELETE FROM {table} WHERE imdb_id IN (SELECT imdb_id FROM works WHERE fetched_at<=?1)"),
+            [now-KEEP_SECONDS])?;
     }
     tx.commit()
 }
