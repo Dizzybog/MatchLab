@@ -14,9 +14,11 @@ The API listens on port **8765**.
 | `GET/POST /search` | Ranked title candidates for a free-text search |
 | `GET/POST /search/titles` | Titles and episode numbers to search an indexer for, from an IMDb or AniDB id |
 | `GET/POST /episode/resolve` | Convert verified IMDb and AniDB episode coordinates |
-| `POST /debug/match` | Inspect matching with the same strict checks as `/match` |
-| `POST /api/dashboard/diagnose` | Explore title-only matches without production API eligibility checks |
+| `POST /debug/match` | The same match as `/match`, with the parsed release, ranked candidates and reason. The dashboard uses it. `/debug/match/strict` is an older name for it |
 | `GET /health` | Check whether matching is ready |
+| `GET /api/dashboard/history`, `GET /api/dashboard/stats` | Request history and 14-day statistics |
+| `GET /api/ml/status`, `GET /api/community/status` | Local learning and community sharing status |
+| `GET /api/debug/parsing` | Optional [diagnostics feed](#read-only-parsing-diagnostics-feed) |
 | `GET /dash` | Open the dashboard (also accepts the legacy `/` redirect) |
 
 ### Check status
@@ -69,85 +71,30 @@ Example response (assuming the selected IMDb identity is `tt0460681`):
 
 **Series coordinate preservation:** MatchLab keeps explicit `SxxEyy` coordinates attached to the selected IMDb series even when an optional AniDB crosswalk is unavailable. For a single explicitly parsed episode without a season, it defaults to **season 1** unless imported first-season bounds disprove that episode (or an unresolved large anime absolute number makes this unsafe). Verified AniDB/TVDB remapping always wins.
 
-If the title has a season but no episode and the imported `season_episodes` table cannot establish the season's final episode, MatchLab retains the season internally (`POST /debug/match/strict` → `selected.season`) and **does not invent an episode**. The legacy four-field `/match` SID contract cannot serialize a season without an episode: it returns the bare IMDb title ID. Clients such as StremThru can retain the known season from `/parse`. With neither coordinate, the same bare IMDb ID is returned; an independently verified AniDB identity can still return ASIDs with null SIDs if IMDb is unavailable.
+If the title has a season but no episode and the imported `season_episodes` table cannot establish the season's final episode, MatchLab retains the season internally (`POST /debug/match` → `selected.season`) and **does not invent an episode**. The legacy four-field `/match` SID contract cannot serialize a season without an episode: it returns the bare IMDb title ID. Clients such as StremThru can retain the known season from `/parse`. With neither coordinate, the same bare IMDb ID is returned; an independently verified AniDB identity can still return ASIDs with null SIDs if IMDb is unavailable.
 
 **Seasons IMDb does not list:** when every series with the title is rejected only because its season is too high, and AniDB has no match either, the season check is dropped. Only complete titles count, and the release's own numbers are returned: `Whose Line Is It Anyway! (US) - S21E01` gives `tt2919910:21:1`, although IMDb lists 14 seasons. Among equally good titles the series with the most seasons wins, if it has at least a tenth of the most popular one's votes. A season range (`S01-S21`) still needs all its seasons.
 
 **Country editions:** a country in the title, also in parentheses (`(UK)`), ranks a series below its namesakes when IMDb names it as another country's edition (`US Version`). IMDb has no such name for some pairs (`House of Cards`), which then go by votes.
 
-For a season-labelled episode range, if the AniDB crosswalk is incomplete but imported IMDb season bounds independently confirm the entire range, MatchLab publishes both IMDb SID endpoints and leaves both ASIDs null. If the IMDb episode table also lacks the bounds, the season is retained in strict diagnostics and the public SID stays a bare title ID. No episode-zero placeholder is ever emitted.
+For a season-labelled episode range, if the AniDB crosswalk is incomplete but imported IMDb season bounds independently confirm the entire range, MatchLab publishes both IMDb SID endpoints and leaves both ASIDs null. If the IMDb episode table also lacks the bounds, the season is retained in `/debug/match` and the public SID stays a bare title ID. No episode-zero placeholder is ever emitted.
 
 
 For a URL query, use `GET /match?title=Supernatural.2005.S01E01`. Both
 endpoints accept `title` or `t_title` as the request input. A supplied
 `year` can constrain matching.
 
-**Production year policy for the public `GET/POST /match` API only:** A parsed or explicitly supplied torrent year
-must match the IMDb title's production year **exactly** (no ±1-year
-tolerance). When no year was parsed, or the candidate IMDb year is
-different, the candidate is eligible **only if at least one** separate
-identity signal is present:
+Which titles, years and release details a match needs is described in
+[Matching rules](MATCHING_RULES.md). In short, with the recommended
+`MATCHLAB_STRICT_MODE=auto`:
 
-- a parsed **season** for a series, such as `S02` or `Season 2`
-- an imported **anime identity** linked to that IMDb candidate
-- a parsed **quality** value, for example `WEB-DL`, `WEBRip` or `BluRay`
+- A name with a season or a quality (`WEB-DL`, `BluRay`) can match on part of a title.
+  So can a name with a year, when the work is from exactly that year.
+- Any other name, such as `Fight Club` or `Fight.Club.1080p.mkv`, needs the
+  work's complete title.
 
-A parsed **resolution** such as `1080p` or `2160p` does **not** count.
-Neither codecs (such as `x265`) nor video extensions substitute for a
-quality value. The matcher checks the parser's `quality` field explicitly;
-this helps exclude unrelated video files that only advertise resolution.
-
-An unmarked episode number alone is not evidence. This rule is applied
-to each candidate before the winner is chosen, not just to the highest
-ranked title. **It does not apply to `POST /debug/match` or the dashboard
-tester.** Entering `Fight Club` in the dashboard without a year or release
-quality still returns ranked IMDb match candidates. Other matching
-constraints, including season bounds and verified AniDB mappings, remain
-unchanged. A date in a daily-show filename (YYYY-MM-DD) remains an
-episode airdate, **not a production year**; the separate Cinemeta
-airdate resolver retains its own ±1-calendar-day timezone tolerance.
-
-### Strict exact-title matching (default)
-
-`MATCHLAB_STRICT_MODE=true` is the default even when the variable is absent.
-Only complete normalized IMDb and AniDB title aliases are eligible.
-To **opt out** and restore the optimized two-stage candidate search, set
-`MATCHLAB_STRICT_MODE: "false"` in Docker Compose (or
-`MATCHLAB_STRICT_MODE=false` in the environment) and restart MatchLab.
-
-When enabled, the **entire public /match and debug/dashboard title-identity
-search** collects *complete normalized title aliases* from both IMDb and
-AniDB before ranking the eligible IMDb identities. A unique exact AniDB alias
-takes priority over an exact IMDb alias for a different work: named anime
-seasons/parts can be catalogued under the parent IMDb series. If multiple
-eligible IMDb identities share the same exact AniDB alias, none receives an
-arbitrary AniDB priority; the ordinary ranking and verified episode gates
-still apply. Explicit country-qualified series titles expand only into
-equivalent complete aliases (`AU` / `Australia`, etc.), not partial titles.
-A strict result can carry verified season/episode and AniDB crosswalk
-coordinates. If a candidate fails ordinary year, type, season or episode
-eligibility, no shorter or longer title is substituted. Strict bypasses
-forward/reversed prefixes, internal partial aliases, source-prefix and
-source-suffix recovery and nonexact anime lookups. A directory path can
-supply its own **independently parsed complete title**.
-
-In particular, `The.Ed.Gein.Story.S01E01` will not be identified as a
-longer IMDb title when the parser extracted only `The Ed`. Exact normalized
-means that differences in case, spaces and punctuation are ignored; it
-**does not mean** substring containment. A non-Latin IMDb alias must also
-match the full Unicode-aware title words to avoid ASCII-key collisions.
-Exact AniDB aliases may correctly link to an IMDb title with a different
-English name; they are still exact matches against the AniDB index.
-
-Strict matching retains the optional ML and always-on final-result caches,
-but strict and broad searches use **separate generation-aware namespaces**.
-A strict result can never reuse a non-strict match from an earlier run.
-Immutable exact Tantivy query caching and parser caching remain available. `/parse`
-still performs normal parsing. The four-field public response format,
-episode validation, and ML rule activation remain unchanged.
-`/debug/match/strict` is an *eligibility-policy* endpoint and is distinct
-from this optional **exact-title** search configuration. See the
-`MATCHLAB_STRICT_MODE` setting in `compose.yaml`.
+A date in a daily-show filename (YYYY-MM-DD) is an episode airdate, **not a
+production year**.
 
 ### Chinese bilingual release paths and absolute episodes
 
@@ -496,7 +443,7 @@ without requiring clients to send a new field. A future explicit
 infohash-keyed torrent context cache would need additional validity guards
 for files with conflicting years and anime subfolder titles.
 
-For detailed ranking, candidates, episode mapping segments and debugging, use `POST /debug/match`. The dashboard at `/dash` also uses diagnostic data (legacy `/` redirects to `/dash`).
+For detailed ranking, candidates, episode mapping segments and debugging, use `POST /debug/match`. The dashboard at `/dash` uses the same endpoint (`/` redirects to `/dash`).
 
 ### Hierarchical paths: deepest metadata wins
 
@@ -541,7 +488,9 @@ MatchLab; it does not crawl folders or read the filesystem.
 ### Title relevance and prefix/suffix ranking
 
 The deterministic matcher first checks country-qualified and exact normalized
-IMDb aliases. Without an exact hit, it queries Tantivy for aliases extending
+IMDb aliases. [Strict matching](MATCHING_RULES.md#strict-mode) stops there. Broad
+matching does too when an exact alias covers every word of the release's title
+(at least six characters, no country tag). Otherwise it also queries Tantivy for aliases extending
 the parsed title at either edge and for complete aliases at the **start or end**
 of the parsed title. The embedded-prefix/suffix query uses one Tantivy term
 union; no SQLite title scan, per-character round trip, learned model or index
@@ -656,9 +605,10 @@ title length. For otherwise eligible IMDb candidates, the ranking is:
    Separate episode leaves have separate cache keys and can never share
    final SID/ASID endpoints. The opt-in persistent ML cache remains
    available; old regex/metadata generations never serve live results.
-   Exploratory dashboard diagnostics bypass the match cache.
 2. **Distance from the release year**, when one was provided; otherwise all
-   candidates have the same distance (zero), regardless of season/episode.
+   candidates have the same distance (zero), regardless of season/episode. A
+   film must be within one year, or within two when it is the only one with
+   the complete title.
 3. **Region preference**: for duplicate normalized IMDb titles, prefer
    the explicitly named country (UK maps to IMDb region GB), or use the
    existing US-first preference if no country is named. Region comes
@@ -666,6 +616,10 @@ title length. For otherwise eligible IMDb candidates, the ranking is:
    location or server locale, and never overrides title relevance or year.
 4. **IMDb `numVotes`** (descending), among candidates with equivalent
    title relevance, year distance and region preference.
+   Before votes, a series that holds the title as its main IMDb title, or
+   that AniDB's title maps to, beats one that only has it as a regional alias.
+   Between an anime and another series, a season in the name favours the
+   other series and no season the anime, unless it is far less voted on.
 5. **Earliest IMDb candidate year**, only when all the preceding criteria tie.
    An unknown candidate year is not considered earlier than a known year.
 
@@ -677,7 +631,8 @@ regional distinction applies, `numVotes` decides.
 Exact country-qualified TV-series aliases are still checked before generic
 title matching. IMDb ID is used only after the above criteria to make exact
 ties deterministic; it is not a semantic score. Original-title flags, media
-type and IMDb AKA ordering are no longer ranking tie-breakers. Media type
+type and IMDb AKA ordering are not tie-breakers, except that shorts, videos
+and single episodes rank after every film and series. Media type
 and season/episode eligibility still decide **which candidates are valid**,
 and independently verified episodes can still promote the correct identity.
 Half-word prefix fallback is intentionally removed. Short exact titles such
@@ -879,7 +834,7 @@ Pass this variable into the MatchLab container using your secrets or Compose
 configuration. Without a valid configuration, debug feed routes return 404.
 With a configured secret, missing or incorrect bearer authorization returns 401.
 Use HTTPS and protect the rest of the application behind your reverse proxy:
-this token does **not** protect the pre-existing public dashboard endpoints.
+this token does **not** protect the other endpoints, the dashboard's included.
 
 ```bash
 # First, learn the latest retained request ID.
@@ -906,15 +861,15 @@ curl -fsS -H "Authorization: Bearer $MATCHLAB_DEBUG_API_TOKEN" \
   ranked candidate details). The default includes the original release title,
   timestamp, status, selected and parsed values, and anomaly flags. Each item
   also exposes `source_policy` (`public_api`, `dashboard_diagnostic`, or `null`
-  when historical policy metadata is absent). Exploratory dashboard selections
-  are not verified production matching labels. New records also retain optional
+  when historical policy metadata is absent). `dashboard_diagnostic` marks
+  older dashboard requests, which followed looser rules than `/match`. New records also retain optional
   request overrides: `request_context_available=true` accompanies a complete
   `replay_request` containing `title`, `year` and `series`. Explicit `null`
   overrides mean they were absent on that request. Older records without this
   context return `request_context_available=false` and `replay_request=null`;
   their original overrides are unknown and must not be inferred from parsed
   or selected metadata. When recorded, `matcher_context` exposes the request's
-  stored `strict_mode` boolean and `semantic_revision` string, including when
+  stored `strict_mode` boolean (`false` means `auto`) and `semantic_revision` string, including when
   `include_details=false`. Missing, null or malformed historical context returns
   `matcher_context=null`. These values come from that stored request and are
   never inferred from the current server's matching mode or revision.
@@ -985,7 +940,7 @@ re-matched on demand. It is never a substitute for new verification.
 
 `title_boundaries` reports counts of locally deduplicated parser-versus-matcher
 title-boundary discrepancies (`observations`) and aggregate generic regex
-review candidates (`review_patterns`). Only strict public matching selections
+review candidates (`review_patterns`). Only matching selections (not older dashboard diagnostics)
 are eligible, and every training example must be independently aligned to
 an entire source-title word span. The fields `min_examples`, `min_imdb_works`,
 `maximum_local_evidence`, `live_activation` and `raw_titles_exported`
@@ -999,7 +954,7 @@ hashes and model candidate predictions do not leave the local opt-in
 SQLite corpus; these candidates cannot automatically become active
 regexes or GitHub proposals.
 
-Set `MATCHLAB_ML_ENABLED=true` on the MatchLab container to opt in.
+Set `MATCHLAB_ML_SIZE_GB` to 1–128 on the MatchLab container to opt in.
 Absolute-anime episode rules and technical-field overlays operate under
 separate validators; this endpoint enumerates the technical-field rules.
 See [Community Learning](COMMUNITY_LEARNING.md) for evidence thresholds,

@@ -2,59 +2,108 @@
 
 How MatchLab decides whether a parsed release matches an IMDb or AniDB identity. For request and response formats, see the [API reference](API.md).
 
-## Strict and diagnostic endpoints
+## Strict mode
 
-The public `/match` and `/debug/match` endpoints have identical strict matching requirements. The dashboard's diagnostic endpoint is intentionally more permissive.
+`MATCHLAB_STRICT_MODE` decides how much of a title has to fit. `/match`, `/debug/match` and the dashboard's tester always follow the same rules.
+
+- **Strict** matching accepts complete titles only.
+- **Broad** matching also accepts part of a title, such as `The Ed Gein Story` for "Monster: The Ed Gein Story", and ranks all candidates together.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` | Broad or strict, depending on what the release name holds (below). The default |
+| `true` | Always strict |
+
+`false` is the old name of `auto` and still works. Restart MatchLab after a change.
+
+In `auto`, a candidate from the broad search counts only when one of these backs up the title:
+
+- the name holds a **season** of a series, such as `S02`
+- the name holds a **quality**, such as `WEB-DL`, `WEBRip` or `BluRay`
+- the name's **year** is exactly the work's year
+- the work is a known **anime**; it is then [matched again strictly](#anime-in-auto-mode)
+
+If no candidate is left and the name has neither a season nor a quality, the release is matched strictly. A resolution (`1080p`), a codec, a file extension or an episode number alone does not count.
+
+| Release | Matching in `auto` |
+| --- | --- |
+| `Fight.Club.Revenge.BluRay.mkv` | Broad: can match "Fight Club" |
+| `Fight Club`, `Fight.Club.1080p.x265.mkv` | Strict: matches "Fight Club", the complete title |
+| `Fight Club Revenge` | Strict: no match |
+| `Interstellar.2013.mkv` | Strict: matches the 2014 film, one year off |
+
+### Anime in auto mode
+
+When broad matching selects an anime, the release is matched again strictly and that result, possibly no match, is used. A partial title such as `One Piece Movie 15` must not land on the anime series.
 
 ## Title word boundaries
 
-Title matching preserves word boundaries in addition to Tantivy's compact normalized key: `Supernatural` (1 word) differs from `Super-Natural` / `Super.Natural` (2 words). **Strict** requires the original word count for exact IMDb and AniDB aliases. **Non-strict** uses the count only as a tie-break preference for normalized-key collisions, not as an exclusion: erroneous parser titles with additional words retain validated prefix/suffix recovery. Word counts are computed from existing names at query time; no metadata reindex is needed.
+Title matching preserves word boundaries in addition to Tantivy's compact normalized key: `Supernatural` (1 word) differs from `Super-Natural` / `Super.Natural` (2 words). **Strict** requires the original word count for exact IMDb and AniDB aliases. **Broad matching** uses the count only as a tie-break preference for normalized-key collisions, not as an exclusion: erroneous parser titles with additional words retain validated prefix/suffix recovery. Word counts are computed from existing names at query time; no metadata reindex is needed.
 
 ## Production year
 
-**Strict production-year rule:** If a torrent filename supplies a year (or the `/match` request explicitly supplies one), the selected IMDb identity **must have that exact year**. Candidates with another year or no valid year are excluded, including AniDB-linked IMDb identities and episode-driven promotions. A release without a production year retains the existing title/episode matching rules. Non-strict mode continues to rank approximate years instead of excluding them. Date-based episodes use their separate airdate logic rather than interpreting an episode airdate as a show's production year. If no series fits such a date, a film with exactly the release's title and the date's year is selected.
+**Strict matching:** if the release name or the request supplies a year, the selected IMDb identity must be **within one year** of it, as festival and release years can differ. Other years and unknown years are excluded, including AniDB-linked identities and episode-driven promotions. Without a year, only the title and episode rules apply; several works with the same title are ranked by region and votes.
 
-The year in this example identifies the 2005 series. `Supernatural` also names
+**Broad matching:** the year ranks the candidates. A film must also be within one year, or within two when it is the only one with the complete title. For a series the year can be a later season's, so any distance is allowed.
+
+ Date-based episodes use their separate airdate logic rather than interpreting an episode airdate as a show's production year. If no series fits such a date, a film with exactly the release's title and the date's year is selected.
+
+In `Supernatural.2005.S01E01` the year identifies the 2005 series. `Supernatural` also names
 an anime series; without a production year, exact anime-title priority can
 select that other identity. Include the year when known to disambiguate titles.
 
 ## Movie collections
 
-A parent folder such as `Harry Potter (2001-2012)/` is a range, not an individual release year. For `Harry Potter (2001-2012)/Harry Potter 1 (2001)`, strict matching uses the child's exact **2001**. For `Harry Potter (2001-2012)/Harry Potter and the Sorcerer's Stone`, no single year is inferred; an exact film title with an IMDb year **within 2001–2012** may satisfy the public match eligibility gate. An out-of-range or unmatched title does not gain an identity from the collection label.
+A parent folder such as `Harry Potter (2001-2012)/` is a range, not an individual release year. For `Harry Potter (2001-2012)/Harry Potter 1 (2001)`, the child's own **2001** is used. For `Harry Potter (2001-2012)/Harry Potter and the Sorcerer's Stone`, no single year is inferred; an exact film title with an IMDb year **within 2001–2012** matches. A film outside the range needs a quality in the name. An out-of-range or unmatched title does not gain an identity from the collection label.
 
 ## Blu-ray folder layouts
 
-For `Harry Potter and the Sorcerer's Stone/STREAM/0000.m2ts` (or `.../BDMV/STREAM/00000.m2ts`), the technical directory and numeric stream filename cannot become IMDb identities or fake episodes. The matcher inherits the individual film's full title from its parent. In strict mode this verified disc structure permits a yearless **unambiguous exact IMDb movie title** to pass the public release-evidence gate. If the exact title belongs to multiple IMDb works and no release year is available, the result stays unmatched instead of guessing; a production year still requires exact equality. Ordinary yearless bare filenames retain their existing public eligibility rules.
+For `Harry Potter and the Sorcerer's Stone/STREAM/0000.m2ts` (or `.../BDMV/STREAM/00000.m2ts`), the technical directory and numeric stream filename cannot become IMDb identities or fake episodes. The matcher inherits the individual film's full title from its parent. Unless the path also names a quality, `auto` needs the folder's complete title.
 
 ## Named anime parts and local seasons
 
 A title such as `Sword Art Online - Alicization S2E02` can use `S2` relative to the named anime part rather than the global IMDb series. MatchLab first requires an **exact, unique AniDB part alias**, proof that this part belongs to a linked family, and a valid AniDB/IMDb **episode crosswalk**. If Alicization begins at IMDb S03 and its second part maps to S04, `S2E02` becomes IMDb S04E02; `S3E02` keeps global S03 because the explicit number equals the part's verified starting season. `P2` similarly selects a verified part, but it **does not necessarily mean another IMDb season**: JoJo Stone Ocean's parts can share IMDb S05 with episode offsets. Ordinary `Enen no Shouboutai S2` remains S02. Unverifiable local markers never manufacture SID or ASID endpoints; incomplete ranges remain unresolved. `/parse` publishes unverified local hints, while only `/match` can validate and convert them.
 
-## Strict exact-title matching (default)
+## Strict exact-title matching
 
-MatchLab compares
-complete IMDb and exact AniDB aliases in the same ranked candidate set.
-An unambiguous exact AniDB title can identify a named anime season/part even
-when a different IMDb work has an exact title match. Explicit country-qualified
-titles (such as `Lego Masters AU` / `Lego Masters Australia`) are treated as
-verified complete aliases, never as partial matches. Strict still excludes
-prefix/suffix, inside-title and original-release recovery. Normal
-season/episode checks apply. With `MATCHLAB_STRICT_MODE=false`, the existing
-broader search (including eligible shorter, whole-word IMDb title aliases and
-original-release suffix recovery) is available without a title-length ban.
-When no title is written like the release, both modes also try other usual
+Strict matching compares complete IMDb and exact AniDB aliases in the same
+ranked candidate set.
+
+- Exact means equal after differences in case, spaces and punctuation are
+  ignored. A non-Latin alias must match the full title words.
+- A unique exact AniDB title wins, also when a different IMDb work has the same
+  title: it can name an anime season or part. Exact AniDB titles can lead to an
+  IMDb title with a different English name.
+- A country in the title (`Lego Masters AU` / `Lego Masters Australia`) counts as
+  part of a complete title, never as a partial match.
+- `First aka Second` matches when both complete names belong to the same single
+  work, as `First (Second)` does.
+- A title the parser cut at a number is continued with the words that follow it
+  (`Fairy Tail: 100 Years Quest`), as a complete title.
+- Each folder of a path can supply its own complete title.
+- Season and episode checks apply. If a candidate fails them, no shorter or
+  longer title takes its place.
+
+## Broad matching
+
+Broad matching first looks for the complete title, too. When that covers every
+word of the release's title, nothing else is searched. Otherwise shorter
+titles inside the release, longer titles it spells out, and titles that end
+with the release's title compete in one ranking, described in the
+[API reference](API.md#title-relevance-and-prefixsuffix-ranking).
+
+## Other spellings
+
+When no title is written like the release, both kinds of matching try other usual
 spellings as complete titles: `Part 2` / `Part II` / `Part Two`, and `Mister` /
-`Mr`. In strict mode, `First aka Second` matches when both complete names belong
-to the same single work, as `First (Second)` does.
-The same last attempt drops a language or edition tag before a film's year
+`Mr`. The same last attempt drops a language or edition tag before a film's year
 (`Noah German 2014`), a lower-case scene group first in the name
 (`blow-how.to.be.single`) and an absolute number after a series title
 (`Show - 05 - S01E05`). `show.501.hdtv` is S05E01 when IMDb lists that episode
 and no other work matches.
-To opt out of strict mode, change `MATCHLAB_STRICT_MODE` to `false` and
-restart MatchLab.
-With no setting, strict remains enabled. Parsing (`/parse`) is unchanged.
-See [strict mode behavior](API.md#strict-exact-title-matching-default). If metadata is missing or conflicting, MatchLab avoids inventing a match. See [API documentation](API.md) for request options, full responses and other endpoints.
+
+If metadata is missing or conflicting, MatchLab avoids inventing a match.
+Parsing (`/parse`) does not depend on the strict mode.
 
 ## TMDB title search (optional)
 

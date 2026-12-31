@@ -45,7 +45,7 @@ fn dashboard_uses_root_absolute_api_paths_on_dash() {
     for path in [
         "json('/api/dashboard/history",
         "json('/api/dashboard/stats",
-        "json('/api/dashboard/diagnose",
+        "json('/debug/match",
         "fetch('/health')",
         "json('/api/ml/status'",
     ] {

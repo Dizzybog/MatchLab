@@ -18,7 +18,7 @@ Automatic initialization and refresh use seven built-in public HTTPS URLs. No en
 
 `MATCHLAB_METADATA_REFRESH_HOURS` defaults to 168 and supports 1–720 hours. The Rust service starts the first refresh on startup, then repeats at the interval. Refreshes are serialized; failures are logged and the last published SQLite database is preserved. The metadata importer builds a staging database, validates integrity, builds and verifies the matching Tantivy generation under `metadata.sqlite3.tantivy/`, and only then atomically replaces the published SQLite database. Each SQLite snapshot records its Tantivy generation ID. Old in-flight readers retain their old generation; no successful refresh rebuilds the newly published index. Historical completed generations are retained for at least seven days, preserving two previous generations.
 
-Alternatively, import six local files using `matchlab-server refresh-metadata <database.sqlite3> <basics.tsv.gz> <akas.tsv.gz> <episodes.tsv.gz> <animeapi.tsv> <anime-list.xml> <anidb-titles.xml.gz>`.
+Alternatively, import six local files (without ratings) using `matchlab-server refresh-metadata <database.sqlite3> <basics.tsv.gz> <akas.tsv.gz> <episodes.tsv.gz> <animeapi.tsv> <anime-list.xml> <anidb-titles.xml.gz>`.
 
 ## Anime-Lists entries with multiple IMDb IDs
 
@@ -176,4 +176,4 @@ curl http://127.0.0.1:8765/health
 
 The container has no built-in authentication. Keep the localhost port binding or use an authenticated HTTPS reverse proxy.
 
-The HTTP listener starts while metadata initializes. Docker health checks return HTTP 503 until the first complete import succeeds. The initial download requires outbound HTTPS connectivity and sufficient disk space.
+The HTTP listener starts while metadata initializes. `/health` returns HTTP 503 until the first complete import succeeds; the container's own health check uses `/health/live`, which is 200 as soon as the server listens. The initial download requires outbound HTTPS connectivity and sufficient disk space.

@@ -12,11 +12,9 @@ services:
       MATCHLAB_DB: /data/metadata.sqlite3
       MATCHLAB_HOST: 0.0.0.0:8765
       MATCHLAB_MAX_CONCURRENT_MATCHES: "2"
-      # true (default): exact IMDb + exact AniDB and complete country aliases.
-      # A unique exact AniDB identity wins; no prefix/suffix/partial fallback.
-      # false: existing broad exact/prefix/suffix discovery and ranking.
-      # Shorter valid IMDb aliases are eligible. Set false to opt out of strict.
-      MATCHLAB_STRICT_MODE: "${MATCHLAB_STRICT_MODE:-true}"
+      # auto: names with a season, year or quality also match on parts of a
+      # title; other names only on a complete title. true: always complete titles.
+      MATCHLAB_STRICT_MODE: "${MATCHLAB_STRICT_MODE:-auto}"
       # Optional: look up titles without a local match at TMDB (sends them there).
       MATCHLAB_TMDB_TOKEN: "${MATCHLAB_TMDB_TOKEN:-}"
       MATCHLAB_TMDB_RATE_LIMIT: "${MATCHLAB_TMDB_RATE_LIMIT:-8}"

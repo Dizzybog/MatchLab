@@ -1,6 +1,6 @@
 # Tantivy runtime architecture
 
-This document describes the current Rust implementation in PR #40.
+This document describes the current Rust implementation.
 
 ## Data ownership
 
@@ -10,7 +10,7 @@ SQLite remains authoritative for relational lookups: `seasons`, `season_episodes
 
 ## Refresh and publication
 
-A complete import stages an immutable SQLite snapshot. It validates all required metadata, runs integrity checks, and records a unique `metadata_state/tantivy_generation` identifier. The importer builds a Tantivy index at `metadata.sqlite3.tantivy/schema5-<generation>` using an unpublished sibling staging directory.
+A complete import stages an immutable SQLite snapshot. It validates all required metadata, runs integrity checks, and records a unique `metadata_state/tantivy_generation` identifier. The importer builds a Tantivy index at `metadata.sqlite3.tantivy/schema7-<generation>` using an unpublished sibling staging directory.
 
 The Tantivy builder commits documents, verifies the committed count, writes a completion marker and syncs index directory entries. Only then does the importer atomically rename the staging SQLite database over the published database.
 

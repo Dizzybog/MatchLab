@@ -49,11 +49,8 @@ use tokio::sync::Semaphore;
 
 static STRICT_MATCH_MODE:OnceLock<bool>=OnceLock::new();
 fn strict_match_mode()->bool{
-    // Runtime sets this before accepting requests. Production fails closed
-    // with exact-only matching if accessed before initialization. Standalone
-    // unit fixtures retain legacy discovery until they explicitly test strict.
     if let Some(forced)=STRICT_OVERRIDE.with(std::cell::Cell::get){return forced;}
-    STRICT_MATCH_MODE.get().copied().unwrap_or(!cfg!(test))
+    STRICT_MATCH_MODE.get().copied().unwrap_or(false)
 }
 thread_local!{
     // Set only for the duration of with_strict_match_mode on this thread.
@@ -69,12 +66,14 @@ fn with_strict_match_mode<T>(f:impl FnOnce()->T)->T{
     let _restore=Restore(STRICT_OVERRIDE.with(|mode|mode.replace(Some(true))));
     f()
 }
+/// `true` is always strict, `auto` (the default) only for names without a season, year or
+/// quality; `false` is what `auto` was called before.
 fn parse_strict_match_mode(raw:Option<&str>)->Result<bool,String>{
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(){
-        None|Some("true"|"1"|"on"|"yes")=>Ok(true),
-        Some("false"|"0"|"off"|"no")=>Ok(false),
+        Some("true"|"1"|"on"|"yes")=>Ok(true),
+        None|Some("auto"|"false"|"0"|"off"|"no")=>Ok(false),
         Some(other)=>Err(format!(
-            "MATCHLAB_STRICT_MODE must be true or false (got {other:?})")),
+            "MATCHLAB_STRICT_MODE must be true or auto (got {other:?})")),
     }
 }
 
@@ -1688,9 +1687,9 @@ fn reconcile_series_coordinates_inner(
 /// Reject candidates whose imported IMDb season cannot contain the
 /// explicitly requested episode. Missing season metadata is not evidence
 /// that an episode exists.
-/// If the torrent has no production year or it differs from this IMDb
-/// candidate's production year, require an independent identity signal:
-/// parsed season, indexed anime identity, or a parsed quality label.
+/// Broad matching only: if the torrent has no production year or it differs
+/// from this IMDb candidate's production year, require an independent identity
+/// signal: parsed season, indexed anime identity, or a parsed quality label.
 
 /// Year matching is EXACT; there is no +/-1 production-year tolerance.
 /// Episode numbers alone are too weak (the common "Title - 04" case).
@@ -1701,6 +1700,11 @@ fn year_signal_eligible(
     let matching_year=release_year.is_some_and(|release|
         candidate_year>0 && candidate_year==release);
     matching_year||has_parsed_season||verified_anime||has_parsed_quality
+}
+/// A season or a quality lets every broad candidate through the rule above.
+fn has_release_signal(parsed:&Value)->bool{
+    parsed.as_object().is_some_and(|parsed|
+        parsed_quality_signal(parsed)||!numbers(parsed.get("seasons")).is_empty())
 }
 fn parsed_quality_signal(parsed:&serde_json::Map<String,Value>)->bool{
     // Resolution alone (1080p/2160p) is common in unrelated video files;
@@ -2116,17 +2120,15 @@ fn movie_collection_year_range(parsed:&serde_json::Map<String,Value>)->Option<(i
         .find_map(matchlab_parser::collection_year_span)
 }
 
-/// Use identical production gates for both a filename and each parent directory.
+/// Use identical identity gates for both a filename and each parent directory.
 /// A candidate rejected later must not prevent the search from climbing.
 #[derive(Clone,Copy)]
 struct ImdbIdentityGate<'a>{
-    policy:MatchPolicy,
     strict:bool,
     year:Option<i32>,
     has_season:bool,
     has_quality:bool,
     collection_year_range:Option<(i32,i32)>,
-    verified_bluray_stream:bool,
     season_range_end:Option<i64>,
     verified_anime_range:Option<&'a str>,
     verified_absolute_episode:Option<&'a str>,
@@ -2153,36 +2155,27 @@ fn strict_anime_imdb_year_eligible(
 fn filter_request_imdb_candidates(
     db:&Connection,hits:Vec<imdb_matcher::Match>,gate:ImdbIdentityGate<'_>,
 )->Vec<imdb_matcher::Match>{
-    // In strict mode, a yearless complete film title in a real Blu-ray
-    // STREAM path is independent identity evidence. Require exactly ONE
-    // IMDb identity before treating a numbered transport stream as a release
-    // signal, so remakes sharing an exact title remain ambiguous without
-    // year metadata. Ordinary bare movie names keep their old public gate.
-    let unique_bluray_identity=gate.strict && gate.year.is_none()
-        &&!gate.has_season && gate.verified_bluray_stream
-        &&hits.iter().map(|row|row.imdb_id.as_str())
-            .collect::<std::collections::HashSet<_>>().len()==1;
     let mut filtered=hits.into_iter().filter(|candidate|{
         // A box-set year window is contextual evidence for a yearless
         // individual film, not the production year of every film in the pack.
         // Strict has already verified the full title/alias before this gate.
-        let in_collection_range=gate.strict && gate.year.is_none()
+        let outside_collection=gate.year.is_none()
             && gate.collection_year_range.is_some_and(|(start,end)|
-                (start..=end).contains(&candidate.year));
+                !(start..=end).contains(&candidate.year));
         // Apply the same hard constraint after any supplementary candidate
-        // promotion, including verified anime episode recovery. This also
-        // covers dashboard diagnostics, not only the public API gate.
+        // promotion, including verified anime episode recovery.
         imdb_matcher::year_eligible(gate.strict,gate.year,candidate.year)
             && (gate.collection_year_range.is_none() ||
                 !matches!(candidate.media_type.as_str(),"tvSeries"|"tvMiniSeries"))
-            && (!matches!(gate.policy,MatchPolicy::PublicApi)
+            // Strict titles are already exact; broad ones need more than a title.
+            && (gate.strict&&!outside_collection
             ||year_signal_eligible(
                 gate.year,candidate.year,gate.has_season,
                 !candidate.anime_ids.is_empty()
                     ||gate.verified_anime_range==Some(candidate.imdb_id.as_str())
                     ||gate.verified_absolute_episode==Some(candidate.imdb_id.as_str()),
                 gate.has_quality,
-            ) || in_collection_range || unique_bluray_identity)
+            ))
     }).collect::<Vec<_>>();
     // An explicit season range is stricter than the season-1 tolerance
     // used for provisional title discovery. No range -> no SQL at all.
@@ -2495,20 +2488,10 @@ fn drop_unlinked_anidb(db:&Connection,winner:&mut Value,
     Ok(())
 }
 
-/// Public requests apply the release identity gate; dashboard diagnostics
-/// deliberately allow a bare title so its candidates can be inspected.
-#[derive(Clone,Copy)]
-enum MatchPolicy { PublicApi, DashboardDiagnostic }
-
-fn diagnose(db_path: &PathBuf, req: &MatchRequest) -> Result<Diagnostic,String> {
-    diagnose_with_policy(db_path,req,MatchPolicy::PublicApi)
-}
 /// The local metadata is IMDb's, extended with the TMDB table. TMDB itself is
 /// only asked about a title that no work there has, or only an old copy.
-fn diagnose_with_policy(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
-)->Result<Diagnostic,String>{
-    let found=diagnose_extended(db_path,req,policy)?;
+fn diagnose(db_path:&PathBuf,req:&MatchRequest)->Result<Diagnostic,String>{
+    let found=diagnose_extended(db_path,req)?;
     if !tmdb::enabled(){return Ok(found);}
     let exact=matched_exactly(db_path,&req.title,&found)?;
     if exact&&!found.selected.as_ref().is_some_and(tmdb::is_source){return Ok(found);}
@@ -2517,7 +2500,7 @@ fn diagnose_with_policy(
     let known=||tmdb::known(db_path,&title);
     if exact&&known()!=Some(false)
         ||!without_match_slot(||tmdb::learn(db_path,search))||known().is_none(){return Ok(found);}
-    let again=diagnose_extended(db_path,req,policy)?;
+    let again=diagnose_extended(db_path,req)?;
     Ok(if again.selected.is_some(){again}else{found})
 }
 /// Whether the selected work has the release's title: as the parser read it, as
@@ -2533,10 +2516,10 @@ fn matched_exactly(db_path:&PathBuf,release:&str,found:&Diagnostic)->Result<bool
 }
 /// Marks a match that rests on TMDB's data.
 fn diagnose_extended(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+    db_path:&PathBuf,req:&MatchRequest
 )->Result<Diagnostic,String>{
-    let mut found=diagnose_local(db_path,req,policy)?;
-    if found.selected.is_none()&&let Some(film)=diagnose_dated_film(db_path,req,policy,&found.parsed)?{found=film;}
+    let mut found=diagnose_local(db_path,req)?;
+    if found.selected.is_none()&&let Some(film)=diagnose_dated_film(db_path,req,&found.parsed)?{found=film;}
     if tmdb::enabled()&&let Some(winner)=found.selected.as_mut()&&!tmdb::is_source(winner)
         &&let (Some(imdb),Some(title))=(winner["imdb_id"].as_str(),winner["matched_title"].as_str())
         &&tantivy_search::rests_on_tmdb(&*open_db(db_path).map_err(|e|e.to_string())?,imdb,title)?{
@@ -2548,12 +2531,12 @@ fn diagnose_extended(
 /// A date without an episode means a series. When no series fits, the date can
 /// be a film's, but only of a film with exactly this title and year.
 fn diagnose_dated_film(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy,parsed:&Value
+    db_path:&PathBuf,req:&MatchRequest,parsed:&Value
 )->Result<Option<Diagnostic>,String>{
     let listed=|key:&str|parsed[key].as_array().is_some_and(|list|!list.is_empty());
     if req.series.is_some()||req.year.is_some()||listed("seasons")||listed("episodes"){return Ok(None);}
     let Some(year)=parsed["date"].as_str().and_then(|date|date.get(..4)?.parse::<i32>().ok())else{return Ok(None)};
-    let film=diagnose_local(db_path,&MatchRequest{title:req.title.clone(),year:Some(year),series:Some(false)},policy)?;
+    let film=diagnose_local(db_path,&MatchRequest{title:req.title.clone(),year:Some(year),series:Some(false)})?;
     Ok(film.selected.as_ref().is_some_and(|winner|winner["category"]=="movie"&&winner["year"]==year
         &&imdb_matcher::clean_title(winner["matched_title"].as_str().unwrap_or_default())
             ==imdb_matcher::clean_title(film.parsed["title"].as_str().unwrap_or_default())).then_some(film))
@@ -2568,16 +2551,24 @@ fn tmdb_search(req:&MatchRequest,parsed:&Value)->Option<tmdb::Search>{
     let series=req.series.or(if episode{Some(true)}else{year.map(|_|false)});
     Some(tmdb::Search{title,year:year.filter(|_|series==Some(false)),series})
 }
+/// In auto mode a name with a season or a quality is matched broadly. Without
+/// them only a title from the release's exact year is, and every other name
+/// follows the strict rules: a bare title gives broad matching too little.
+///
 /// Anime follows the strict rules in both modes: when broad matching selects
 /// an anime identity, the request is matched again strictly and that result
 /// (possibly no match) is used. A partial title such as "One Piece Movie 15"
 /// must not land on the anime series just because broad matching allows it.
 fn diagnose_local(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+    db_path:&PathBuf,req:&MatchRequest
 )->Result<Diagnostic,String>{
-    let broad=diagnose_with_policy_mode(db_path,req,policy)?;
+    let mut broad=diagnose_in_mode(db_path,req)?;
+    if !strict_match_mode()&&broad.selected.is_none()&&!has_release_signal(&parse_cached(&req.title)?){
+        broad=with_strict_match_mode(||diagnose_in_mode(db_path,req))?;
+        broad.reason=format!("{} (no season or quality: strict rules)",broad.reason);
+    }
     if broad.selected.as_ref().is_none_or(|winner|winner["season"].is_null()&&winner["episode"].is_null())
-        &&let Some(found)=diagnose_compact_episode(db_path,req,policy)?
+        &&let Some(found)=diagnose_compact_episode(db_path,req)?
         &&broad.selected.as_ref().is_none_or(|winner|
             found.selected.as_ref().is_some_and(|episode|episode["imdb_id"]==winner["imdb_id"])){
         return Ok(found);
@@ -2585,7 +2576,7 @@ fn diagnose_local(
     if strict_match_mode() || !selected_is_anime(db_path,broad.selected.as_ref())?{
         return Ok(broad);
     }
-    let mut strict=with_strict_match_mode(||diagnose_with_policy_mode(db_path,req,policy))?;
+    let mut strict=with_strict_match_mode(||diagnose_in_mode(db_path,req))?;
     strict.reason=format!("{} (anime: strict rules)",strict.reason);
     Ok(strict)
 }
@@ -2594,7 +2585,7 @@ fn diagnose_local(
 /// a title or an absolute episode, so this never replaces another work, follows
 /// the strict rules and needs an episode IMDb lists.
 fn diagnose_compact_episode(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+    db_path:&PathBuf,req:&MatchRequest
 )->Result<Option<Diagnostic>,String>{
     static COMPACT:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||regex::Regex::new(
         r"(?i)([a-z0-9)][ ._])([1-9][0-9]?)([0-9]{2})([ ._-]+(?:proper|repack|real|internal|480p|720p|1080p|hdtv|pdtv|dsr|dvdrip|web|bluray|bdrip|xvid|[xh][ .]?26[45]))"
@@ -2604,7 +2595,7 @@ fn diagnose_compact_episode(
     if (1900..=2100).contains(&(season*100+episode))||episode==0{return Ok(None);}
     let request=MatchRequest{year:req.year,series:req.series,
         title:COMPACT.replace(&req.title,"${1}S${2}E${3}${4}").into_owned()};
-    let found=with_strict_match_mode(||diagnose_with_policy_mode(db_path,&request,policy))?;
+    let found=with_strict_match_mode(||diagnose_in_mode(db_path,&request))?;
     let Some(imdb)=found.selected.as_ref().and_then(|winner|winner["imdb_id"].as_str())else{return Ok(None)};
     let db=open_db(db_path).map_err(|e|e.to_string())?;
     let listed=db.query_row_cached(
@@ -2630,8 +2621,8 @@ fn selected_is_anime(db_path:&PathBuf,selected:Option<&Value>)->Result<bool,Stri
     Ok(linked!=0)
 }
 
-fn diagnose_with_policy_mode(
-    db_path:&PathBuf,req:&MatchRequest,policy:MatchPolicy
+fn diagnose_in_mode(
+    db_path:&PathBuf,req:&MatchRequest
 )->Result<Diagnostic,String>{
     if req.title.trim().is_empty() || req.title.len() > 4096 { return Err("title must be 1–4096 bytes".into()); }
     let mut parsed_value=parse_cached(&req.title)?;
@@ -3243,7 +3234,7 @@ fn diagnose_with_policy_mode(
             || exact_anime_identity(&db,title)?.is_some(),
     };
     let gate=ImdbIdentityGate{
-        policy,strict:strict_match_mode(),year,has_season:series&&!seasons.is_empty(),
+        strict:strict_match_mode(),year,has_season:series&&!seasons.is_empty(),
         has_quality:parsed_quality,
         collection_year_range:if year.is_none()&&!series{
             parsed.get("collection_year_range").and_then(Value::as_array)
@@ -3253,8 +3244,6 @@ fn diagnose_with_policy_mode(
                 })
                 .or_else(||movie_collection_year_range(parsed))
         }else{None},
-        verified_bluray_stream:!series
-            &&matchlab_parser::bluray_movie_stream_path(&req.title),
         season_range_end:season_range.map(|(_,end)|end),
         verified_anime_range:verified_anime_range_imdb.as_deref(),
         verified_absolute_episode:verified_absolute_episode_imdb.as_deref(),
@@ -4288,7 +4277,7 @@ static TORRENT_MATCH_CACHE:OnceLock<query_cache::QueryCache<Diagnostic>>=OnceLoc
 // A semantic matcher change must invalidate old persistent ML match results,
 // even when metadata.sqlite3, learned regex rules and the strict-mode flag
 // are unchanged. Bump this revision when altering title/year eligibility.
-const MATCHER_SEMANTIC_REVISION:&str="worldwide-rename-broad-v14";
+const MATCHER_SEMANTIC_REVISION:&str="worldwide-rename-broad-v15";
 fn scoped_match_generation(metadata:&str,strict:bool)->String{
     // A kept result must not outlive the source of its episode date.
     let tmdb=if tmdb::enabled(){":tmdb2"}else{""};
@@ -4334,7 +4323,7 @@ fn index_needs_fresh_metadata(db:&Connection)->bool{
     !has_titles && !tantivy_search::index_ready(db)
 }
 
-fn history_details_with_request(mut details:Value,req:&MatchRequest,policy:MatchPolicy)->Value{
+fn history_details_with_request(mut details:Value,req:&MatchRequest)->Value{
     if let Some(record)=details.as_object_mut(){
         // Both keys must be present: explicit null means the new event had
         // no override; an absent object on legacy history means unknown.
@@ -4348,59 +4337,36 @@ fn history_details_with_request(mut details:Value,req:&MatchRequest,policy:Match
             "strict_mode":strict_match_mode(),
             "semantic_revision":MATCHER_SEMANTIC_REVISION
         }));
-        // Policy is replay provenance even when learning is disabled.
-        // Retain the existing key used by the independent ML evidence queue.
-        record.insert("ml_source_policy".into(),json!(
-            if matches!(policy,MatchPolicy::PublicApi){"public_api"}
-            else{"dashboard_diagnostic"}));
+        // The ML evidence queue tells these from older dashboard diagnostics.
+        record.insert("ml_source_policy".into(),json!("public_api"));
     }
     details
 }
 
-fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result<Diagnostic,String>{
+fn diagnose_logged(state:&AppState,req:&MatchRequest)->Result<Diagnostic,String>{
     let start=Instant::now();
-    // Dashboard-only exploratory diagnostics deliberately bypass matching
-    // caches. /match and strict /debug/match use the identical PublicApi
-    // eligibility policy and may share verified cache entries.
-    // Cache only public-policy results. Strict and broad searches use
-    // distinct versioned namespaces and distinct final-result keys; one
-    // can never serve the other, even after an opt-out/restart. Exploratory
-    // dashboard diagnostics still bypass these caches entirely.
-    let public_policy=matches!(policy,MatchPolicy::PublicApi);
-    let cacheable=public_policy;
     // Snapshot generation once: the persistent ML namespace is the same
     // fingerprint when ML is enabled, but the always-on cache also works
     // without ML. Avoid hashing metadata/WAL twice for the same snapshot.
-    let (mut generation,mut whole_path_generation)=if cacheable{
-        match_generations(&state.db)
-    }else{(None,None)};
-    let mut result=if cacheable{
-        if let Some(snapshot)=generation.as_deref().and_then(|ns|
-            learning_cache::get_match(&req.title,req.year,req.series,ns)){
-            match serde_json::from_value::<Diagnostic>(snapshot){
-                Ok(diagnostic)=>Ok(diagnostic),
-                Err(_)=>whole_torrent_cached_diagnose(
-                    &state.db,req,whole_path_generation.as_deref()),
-            }
-        }else{whole_torrent_cached_diagnose(
-            &state.db,req,whole_path_generation.as_deref())}
-    }else{
-        diagnose_with_policy(&state.db,req,policy)
+    let (mut generation,mut whole_path_generation)=match_generations(&state.db);
+    let mut result=match generation.as_deref().and_then(|ns|
+        learning_cache::get_match(&req.title,req.year,req.series,ns))
+        .and_then(|snapshot|serde_json::from_value::<Diagnostic>(snapshot).ok()){
+        Some(diagnostic)=>Ok(diagnostic),
+        None=>whole_torrent_cached_diagnose(&state.db,req,whole_path_generation.as_deref()),
     };
     // Re-evaluate at most once after a metadata or rule generation change.
     // Refresh both related fingerprints together; never accept a stale SID.
-    if cacheable {
-        let (latest_namespace,latest_fingerprint)=match_generations(&state.db);
-        if latest_fingerprint!=whole_path_generation || latest_namespace!=generation {
-            generation=latest_namespace;
-            whole_path_generation=latest_fingerprint;
-            result=whole_torrent_cached_diagnose(
-                &state.db,req,whole_path_generation.as_deref());
-            // Only a recomputation can straddle a new change; otherwise the
-            // check above was already the final one.
-            if match_generations(&state.db)!=(generation.clone(),whole_path_generation.clone()){
-                return Err("matching metadata or learned regex changed during request; retry".into());
-            }
+    let (latest_namespace,latest_fingerprint)=match_generations(&state.db);
+    if latest_fingerprint!=whole_path_generation || latest_namespace!=generation {
+        generation=latest_namespace;
+        whole_path_generation=latest_fingerprint;
+        result=whole_torrent_cached_diagnose(
+            &state.db,req,whole_path_generation.as_deref());
+        // Only a recomputation can straddle a new change; otherwise the
+        // check above was already the final one.
+        if match_generations(&state.db)!=(generation.clone(),whole_path_generation.clone()){
+            return Err("matching metadata or learned regex changed during request; retry".into());
         }
     }
     let elapsed=start.elapsed().as_millis() as u64;
@@ -4411,7 +4377,7 @@ fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result
             let details=serde_json::to_value(d).unwrap_or(Value::Null);
             // A kept result without the exact title would hide one TMDB learns later, or
             // could not be asked about; the TMDB table remembers its own answers.
-            if cacheable && (!tmdb::enabled()||matched_exactly(&state.db,&req.title,d).unwrap_or(false))
+            if (!tmdb::enabled()||matched_exactly(&state.db,&req.title,d).unwrap_or(false))
                 && !d.selected.as_ref().is_some_and(tmdb::is_source)
                 && let Some(ref ns)=generation {
                 learning_cache::put_match(
@@ -4419,14 +4385,14 @@ fn diagnose_logged(state:&AppState,req:&MatchRequest,policy:MatchPolicy)->Result
             }
             // Request provenance belongs to history, after the cache has
             // copied the pristine Diagnostic. It never changes API output.
-            let details=history_details_with_request(details,req,policy);
+            let details=history_details_with_request(details,req);
             let status=if d.selected.is_some(){"matched"}else{"unmatched"};
             dashboard_history::record_async(
                 &state.history,&req.title,status,d.selected.as_ref(),details,elapsed);
         },
         Err(error)=>dashboard_history::record_async(
             &state.history,&req.title,"error",None,
-            history_details_with_request(json!({"error":error}),req,policy),elapsed),
+            history_details_with_request(json!({"error":error}),req),elapsed),
     }
     result
 }
@@ -4740,7 +4706,7 @@ fn without_match_slot<T>(wait:impl FnOnce()->T)->T{
 /// Bound CPU-heavy matching before it enters Tokio's blocking thread pool.
 /// This preserves full candidate ranking while protecting the process against
 /// request bursts during metadata imports and index-generation changes.
-async fn run_match(state: AppState, req: MatchRequest, policy:MatchPolicy)
+async fn run_match(state: AppState, req: MatchRequest)
     -> Result<Result<Diagnostic,String>,String> {
     let permit=state.match_slots.clone().acquire_owned().await
         .map_err(|e|e.to_string())?;
@@ -4750,22 +4716,14 @@ async fn run_match(state: AppState, req: MatchRequest, policy:MatchPolicy)
         impl Drop for Release{fn drop(&mut self){MATCH_SLOT.set(None);}}
         let _release=Release;
         MATCH_SLOT.set(Some(permit));
-        diagnose_logged(&state,&req,policy)
+        diagnose_logged(&state,&req)
     }).await.map_err(|e|e.to_string())
 }
 
-// The dashboard intentionally permits loose title-only diagnostics, but a
-// background service must be able to inspect the *same* production decision
-// as /match. A separate strict endpoint avoids changing dashboard behavior.
-fn request_policy(debug:bool,strict:bool)->MatchPolicy{
-    if debug && !strict{MatchPolicy::DashboardDiagnostic}
-    else{MatchPolicy::PublicApi}
-}
-
-async fn match_response(state:AppState,req:MatchRequest,debug:bool,strict:bool)
+async fn match_response(state:AppState,req:MatchRequest,debug:bool)
     -> (StatusCode,Json<Value>){
     if !matching_available(&state){return indexing_response();}
-    match run_match(state,req,request_policy(debug,strict)).await{
+    match run_match(state,req).await{
         Ok(Ok(d))=>{
             let value=if debug{
                 serde_json::to_value(d).unwrap_or(Value::Null)
@@ -4781,34 +4739,20 @@ async fn match_response(state:AppState,req:MatchRequest,debug:bool,strict:bool)
 
 async fn match_request(State(state):State<AppState>,Json(req):Json<MatchRequest>)
     -> (StatusCode,Json<Value>){
-    match_response(state,req,false,false).await
+    match_response(state,req,false).await
 }
 
 /// GET /match?title=...&year=...
 async fn get_match_request(State(state):State<AppState>,Query(req):Query<MatchRequest>)
     -> (StatusCode,Json<Value>){
-    match_response(state,req,false,false).await
+    match_response(state,req,false).await
 }
 
-// Integration diagnostics and public /match MUST share the same identity
-// selection policy. The dashboard's intentionally permissive search has a
-// separate endpoint so it cannot corrupt StremThru crosswalk validation.
+/// The same match as /match, with the parsed release, the ranked candidates
+/// and the range segments. The dashboard's tester uses it too.
 async fn debug_request(State(state):State<AppState>,Json(req):Json<MatchRequest>)
     -> (StatusCode,Json<Value>){
-    match_response(state,req,true,true).await
-}
-
-async fn dashboard_diagnose_request(State(state):State<AppState>,Json(req):Json<MatchRequest>)
-    -> (StatusCode,Json<Value>){
-    match_response(state,req,true,false).await
-}
-
-/// The integration-safe debug endpoint uses exactly the same selection
-/// policy as /match, but returns the selected range segments as diagnostics.
-/// Do not use the permissive dashboard policy for cross-request verification.
-async fn strict_debug_request(State(state):State<AppState>,Json(req):Json<MatchRequest>)
-    -> (StatusCode,Json<Value>){
-    match_response(state,req,true,true).await
+    match_response(state,req,true).await
 }
 
 #[tokio::main]
@@ -4895,7 +4839,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let strict_raw=env::var("MATCHLAB_STRICT_MODE").ok();
     let strict=parse_strict_match_mode(strict_raw.as_deref())?;
     let _=STRICT_MATCH_MODE.set(strict);
-    tracing::info!(strict_mode=strict,
+    tracing::info!(strict_mode=if strict{"true"}else{"auto"},
         "IMDb and AniDB title matching policy configured");
     tmdb::configure(env::var("MATCHLAB_TMDB_TOKEN").ok(),
         env::var("MATCHLAB_TMDB_RATE_LIMIT").ok().as_deref())?;
@@ -5143,8 +5087,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/episode/resolve",get(episode_conversion::get_resolve).post(episode_conversion::post_resolve))
         .route("/parse",get(get_parse_request).post(parse_request))
         .route("/debug/match",post(debug_request))
-        .route("/debug/match/strict",post(strict_debug_request))
-        .route("/api/dashboard/diagnose",post(dashboard_diagnose_request))
+        .route("/debug/match/strict",post(debug_request))
         .with_state(AppState{db:Arc::new(PathBuf::from(db)),history:Arc::new(PathBuf::from(history_db)),
             match_slots:Arc::new(Semaphore::new(max_matches)),
             index_phase:index_state,history_ready});
@@ -5190,12 +5133,12 @@ mod tests {
             scoped_match_generation(key,true));
     }
     #[test]
-    fn strict_mode_defaults_to_exact_only_and_rejects_invalid_configuration(){
-        assert_eq!(parse_strict_match_mode(None),Ok(true));
+    fn strict_mode_defaults_to_auto_and_rejects_invalid_configuration(){
+        assert_eq!(parse_strict_match_mode(None),Ok(false));
         for value in ["true","TRUE","1","on","yes"," true "]{
             assert_eq!(parse_strict_match_mode(Some(value)),Ok(true),"{value}");
         }
-        for value in ["false","FALSE","0","off","no"," false "]{
+        for value in ["auto","AUTO","false","FALSE","0","off","no"," false "]{
             assert_eq!(parse_strict_match_mode(Some(value)),Ok(false),"{value}");
         }
         for value in ["strict","enabled","2",""]{
@@ -5217,7 +5160,7 @@ mod tests {
         // to the /dash path. Matching endpoints remain unchanged.
         assert!(html.contains("fetch('/health')"));
         assert!(html.contains("json('/api/dashboard/history"));
-        assert!(html.contains("json('/api/dashboard/diagnose"));
+        assert!(html.contains("json('/debug/match"));
     }
     #[test]
     fn airdate_releases_never_expand_to_season_packs() {
@@ -5389,8 +5332,8 @@ mod tests {
         let parsed=matchlab_parser::parse_title(
             "Monster/The.Ed.Gein.Story/E02.mkv",false).unwrap();
         let gate=ImdbIdentityGate{
-            policy:MatchPolicy::PublicApi,strict:false,year:Some(2004),
-            has_season:false,has_quality:false,collection_year_range:None,verified_bluray_stream:false,season_range_end:None,
+            strict:false,year:Some(2004),
+            has_season:false,has_quality:false,collection_year_range:None,season_range_end:None,
             verified_anime_range:None,verified_absolute_episode:None,
         };
         let recovered=bottom_up_imdb_path_match(
@@ -5405,8 +5348,8 @@ mod tests {
         let parsed=matchlab_parser::parse_title(
             "The.Ed.Gein.Story/Monster/S02/E02.mkv",false).unwrap();
         let gate=ImdbIdentityGate{
-            policy:MatchPolicy::PublicApi,strict:false,year:None,
-            has_season:true,has_quality:false,collection_year_range:None,verified_bluray_stream:false,season_range_end:Some(2),
+            strict:false,year:None,
+            has_season:true,has_quality:false,collection_year_range:None,season_range_end:Some(2),
             verified_anime_range:None,verified_absolute_episode:None,
         };
         let recovered=bottom_up_imdb_path_match(
@@ -6686,8 +6629,8 @@ mod tests {
             title:"District 9".into(),year:None,series:None}).unwrap();
         assert!(ordinary.parsed.get("anime_title_verified").is_none());
         let ordinary_public=public_match_response(ordinary.selected);
-        assert!(ordinary_public["sid_start"].is_null(),
-            "a bare movie number without anime verification must not publish: {ordinary_public}");
+        assert_eq!(ordinary_public["sid_start"],"tt0133093",
+            "a number in a complete film title is not an episode: {ordinary_public}");
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
@@ -6765,19 +6708,17 @@ mod tests {
             Some("tt0248119"),"fixture must reproduce wrong 1993 match: {initial:?}");
         drop(db);
         let req=MatchRequest{title:raw.into(),year:None,series:None};
-        for policy in [MatchPolicy::DashboardDiagnostic,MatchPolicy::PublicApi]{
-            let diag=diagnose_with_policy(&path,&req,policy).unwrap();
-            let winner=diag.selected.unwrap_or_else(||panic!(
-                "No JoJo match; parsed={:?}, candidates={:?}, reason={}",
-                diag.parsed,diag.imdb_candidates,diag.reason));
-            assert_eq!(winner["imdb_id"],"tt2359704","{winner}");
-            assert_eq!(winner["season"],2,"{winner}");
-            assert_eq!(winner["episode"],37,"{winner}");
-            assert_eq!(public_match_response(Some(winner)),json!({
-                "sid_start":"tt2359704:2:37","sid_end":"tt2359704:2:37",
-                "asid_start":"10002:13","asid_end":"10002:13"
-            }));
-        }
+        let diag=diagnose(&path,&req).unwrap();
+        let winner=diag.selected.unwrap_or_else(||panic!(
+            "No JoJo match; parsed={:?}, candidates={:?}, reason={}",
+            diag.parsed,diag.imdb_candidates,diag.reason));
+        assert_eq!(winner["imdb_id"],"tt2359704","{winner}");
+        assert_eq!(winner["season"],2,"{winner}");
+        assert_eq!(winner["episode"],37,"{winner}");
+        assert_eq!(public_match_response(Some(winner)),json!({
+            "sid_start":"tt2359704:2:37","sid_end":"tt2359704:2:37",
+            "asid_start":"10002:13","asid_end":"10002:13"
+        }));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
     }
@@ -6838,8 +6779,8 @@ mod tests {
             "positive IMDb coverage outranks an open-ended alternate");
         for (release,end) in [(raw,37),
             ("JoJos Bizarre Adventure S02E37-E48 DUBBED XviD-AFG",48)]{
-            let result=diagnose_with_policy(&path,&MatchRequest{
-                title:release.into(),year:None,series:None},MatchPolicy::PublicApi)
+            let result=diagnose(&path,&MatchRequest{
+                title:release.into(),year:None,series:None})
                 .unwrap();
             let winner=result.selected.expect("verified TV episode");
             assert_eq!(winner["imdb_id"],"tt2359704");
@@ -6856,24 +6797,24 @@ mod tests {
         db.execute("DELETE FROM season_episodes WHERE imdb_id='tt0248119'",[])
             .unwrap();
         tantivy_search::warmup(&db).unwrap();
-        let partial=diagnose_with_policy(&path,&MatchRequest{
+        let partial=diagnose(&path,&MatchRequest{
             title:"JoJos Bizarre Adventure S02E37-E48 DUBBED XviD-AFG".into(),
-            year:None,series:None},MatchPolicy::PublicApi).unwrap();
+            year:None,series:None}).unwrap();
         assert_ne!(partial.selected.unwrap()["imdb_id"],"tt2359704",
             "max 40 cannot prove the complete E37-E48 request");
         // Outlier episode numbers cannot establish positive IMDb evidence.
         db.execute("UPDATE season_episodes SET max_episode=100000
             WHERE imdb_id='tt2359704'",[]).unwrap();
         tantivy_search::warmup(&db).unwrap();
-        let outlier=diagnose_with_policy(&path,&MatchRequest{
-            title:raw.into(),year:None,series:None},MatchPolicy::PublicApi).unwrap();
+        let outlier=diagnose(&path,&MatchRequest{
+            title:raw.into(),year:None,series:None}).unwrap();
         assert_eq!(outlier.selected.unwrap()["imdb_id"],"tt0248119");
         // Missing bounds remain uncertain and preserve the established
         // crosswalk fallback; no negative metadata rule is introduced.
         db.execute("DELETE FROM season_episodes",[]).unwrap();
         tantivy_search::warmup(&db).unwrap();
-        let unknown=diagnose_with_policy(&path,&MatchRequest{
-            title:raw.into(),year:None,series:None},MatchPolicy::PublicApi).unwrap();
+        let unknown=diagnose(&path,&MatchRequest{
+            title:raw.into(),year:None,series:None}).unwrap();
         assert_eq!(unknown.selected.unwrap()["imdb_id"],"tt0248119");
         drop(db);
         std::fs::remove_file(&path).unwrap();
@@ -7575,7 +7516,7 @@ mod tests {
 
 
     #[tokio::test]
-    async fn dashboard_finds_bare_fight_club_but_public_api_enforces_year_policy(){
+    async fn auto_mode_matches_names_without_season_year_or_quality_strictly(){
         let stamp=std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path=std::env::temp_dir().join(format!(
@@ -7610,41 +7551,19 @@ mod tests {
             index_phase:Arc::new(Mutex::new(IndexPhase::Ready)),
             history_ready:Arc::new(AtomicBool::new(true)),
         };
-        // Dashboard diagnosis keeps all candidate rankings, even without
-        // release metadata, without weakening the public /match contract.
-        for title in ["Fight Club","Fight.Club.1080p.x265.mkv",
-            "Fight.Club.2000.mkv"]{
-            let request=||MatchRequest{
-                title:title.into(),year:None,series:None};
-            let (status,Json(debug))=match_response(
-                state.clone(),request(),true,false).await;
+        // Without a season, the film's year or a quality only the complete
+        // title counts (and the strict year rule); /debug/match agrees.
+        for (title,found) in [("Fight Club",true),("Fight.Club.1080p.x265.mkv",true),
+            ("Fight.Club.1999.mkv",true),("Fight.Club.2000.mkv",true),("Fight.Club.2005.mkv",false),
+            ("Fight Club Revenge",false),("Fight.Club.Revenge.1080p.mkv",false),
+            ("Fight.Club.Revenge.1999.mkv",true),("Fight.Club.Revenge.BluRay.mkv",true)]{
+            let request=||Json(MatchRequest{title:title.into(),year:None,series:None});
+            let (status,Json(api))=match_request(State(state.clone()),request()).await;
             assert_eq!(status,StatusCode::OK,"{title}");
-            assert_eq!(debug["selected"]["imdb_id"],"tt0137523","{title}");
-            let (status,Json(api))=match_response(
-                state.clone(),request(),false,false).await;
-            assert_eq!(status,StatusCode::OK,"{title}");
-            assert!(api["sid_start"].is_null(),
-                "public API must enforce production-year signal for {title}");
-            // Regression: /debug/match must apply exactly the same
-            // production eligibility filter as /match. The separate
-            // dashboard route above remains intentionally permissive.
-            let (debug_status,Json(integration_debug))=debug_request(
-                State(state.clone()),Json(request())).await;
-            assert_eq!(debug_status,StatusCode::OK,"{title}");
-            assert!(integration_debug["selected"].is_null(),
-                "debug published a candidate excluded by /match for {title}: {integration_debug}");
+            assert_eq!(api["sid_start"],if found{json!("tt0137523")}else{Value::Null},"{title}");
+            let (_,Json(debug))=debug_request(State(state.clone()),request()).await;
+            assert_eq!(debug["selected"]["imdb_id"],api["sid_start"],"{title}");
         }
-        let (status,Json(api))=match_response(state.clone(),
-            MatchRequest{title:"Fight.Club.1999.mkv".into(),
-                year:None,series:None},false,false).await;
-        assert_eq!(status,StatusCode::OK);
-        assert_eq!(api["sid_start"],"tt0137523");
-        let (status,Json(debug))=debug_request(State(state),Json(MatchRequest{
-            title:"Fight.Club.1999.mkv".into(),year:None,series:None,
-        })).await;
-        assert_eq!(status,StatusCode::OK);
-        assert_eq!(debug["selected"]["imdb_id"],"tt0137523");
-        assert_eq!(api["sid_start"],debug["selected"]["imdb_id"]);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(format!("{}.tantivy",path.display())).unwrap();
         std::fs::remove_file(&history).unwrap();
@@ -7724,7 +7643,7 @@ mod tests {
         assert_eq!(ready["status"],"indexing");
         let (status,Json(matched))=match_response(state,MatchRequest{
             title:"One Piece S21E03".into(),year:None,series:None
-        },false,false).await;
+        },false).await;
         assert_eq!(status,StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(matched["status"],"indexing");
         assert!(matched["error"].as_str().unwrap().contains("indexing"));
@@ -8325,10 +8244,9 @@ mod tests {
             assert!(parsed.get("year").is_none(),"{path}: {parsed:?}");
             assert!(matchlab_parser::bluray_movie_stream_path(path));
             let gate=ImdbIdentityGate{
-                policy:MatchPolicy::PublicApi,strict:true,year:None,
+                strict:true,year:None,
                 has_season:false,has_quality:false,
-                collection_year_range:movie_collection_year_range(&parsed),
-                verified_bluray_stream:true,season_range_end:None,
+                collection_year_range:movie_collection_year_range(&parsed),season_range_end:None,
                 verified_anime_range:None,verified_absolute_episode:None,
             };
             let found=bottom_up_imdb_path_match(&db,&parsed,None,false,0,
@@ -8338,22 +8256,6 @@ mod tests {
             assert_eq!(found.1[0].imdb_id,"tt0241527",
                 "{path} must not match STREAM or 0000 despite more votes");
         }
-        let path="Harry Potter and the Sorcerer's Stone/stream/0000.m2ts";
-        let parsed=matchlab_parser::parse_title(path,false).unwrap();
-        let gate=ImdbIdentityGate{
-            policy:MatchPolicy::PublicApi,strict:true,year:None,
-            has_season:false,has_quality:false,collection_year_range:None,
-            verified_bluray_stream:true,season_range_end:None,
-            verified_anime_range:None,verified_absolute_episode:None,
-        };
-        db.execute("INSERT INTO titles VALUES
-            ('tt5555555','Harry Potter and the Sorcer''s Stone',
-             'harrypotterthesorcerersstone',2002,'movie','US',0,1,'movie')",[])
-            .unwrap();
-        assert!(bottom_up_imdb_path_match(&db,&parsed,None,false,0,
-            false,false,|hits|filter_request_imdb_candidates(&db,hits,gate))
-            .unwrap().is_none(),
-            "without a production year, shared-title remakes must remain ambiguous");
     }
 
     #[test]
@@ -8435,9 +8337,9 @@ mod tests {
             anime_ids:std::collections::BTreeMap::new(),
         };
         let gate=ImdbIdentityGate{
-            policy:MatchPolicy::PublicApi,strict:true,year:None,
+            strict:true,year:None,
             has_season:false,has_quality:false,
-            collection_year_range:range,verified_bluray_stream:false,season_range_end:None,
+            collection_year_range:range,season_range_end:None,
             verified_anime_range:None,verified_absolute_episode:None,
         };
         let filtered=filter_request_imdb_candidates(&db,vec![
@@ -9779,9 +9681,9 @@ mod tests {
                 .is_ok_and(|max|max>=9))
             .map(|candidate|candidate.imdb_id.clone()).collect::<Vec<_>>();
         let gate=ImdbIdentityGate{
-            policy:MatchPolicy::DashboardDiagnostic,strict:false,
+            strict:false,
             year:None,has_season:true,has_quality:true,
-            collection_year_range:None,verified_bluray_stream:false,season_range_end:Some(9),verified_anime_range:None,
+            collection_year_range:None,season_range_end:Some(9),verified_anime_range:None,
             verified_absolute_episode:None,
         };
         let actual=filter_request_imdb_candidates(&db,hits,gate)
@@ -9850,15 +9752,6 @@ mod tests {
         })));
         assert_eq!(valid["sid_start"],"tt1234567:2:8");
         assert_eq!(valid["sid_end"],"tt1234567:3:2");
-    }
-
-    #[test]
-    fn stremthru_strict_debug_matches_production_policy(){
-        assert!(matches!(request_policy(false,false),MatchPolicy::PublicApi));
-        assert!(matches!(request_policy(true,true),MatchPolicy::PublicApi));
-        assert!(matches!(request_policy(true,false),MatchPolicy::DashboardDiagnostic));
-        // /debug/match calls with (debug=true,strict=true), while the
-        // dashboard's independent interactive route uses (true,false).
     }
 
     #[test]
@@ -9960,33 +9853,29 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let path=folder.join("history.sqlite3");
         dashboard_history::initialize(&path).unwrap();
-        // Provenance is independent of ML enablement: both request policies
-        // are always recorded by the same history decoration path.
-        for (policy,source) in [(MatchPolicy::PublicApi,"public_api"),
-            (MatchPolicy::DashboardDiagnostic,"dashboard_diagnostic")]{
-            for (year,series) in [(Some(2005),Some(false)),(None,None),(None,Some(true))]{
-                let req=MatchRequest{title:"Example.S01E07".into(),year,series};
-                let details=history_details_with_request(pristine.clone(),&req,policy);
-                assert_eq!(details["request_context"],json!({"year":year,"series":series}));
-                assert_eq!(details["ml_source_policy"],source);
-                assert_eq!(details["matcher_context"],json!({
-                    "strict_mode":strict_match_mode(),
-                    "semantic_revision":MATCHER_SEMANTIC_REVISION
-                }));
-                assert!(!details["request_context"].as_object().unwrap().contains_key("title"));
-                dashboard_history::record(&path,&req.title,"unmatched",None,&details,1);
-                let stored=dashboard_history::history(&path,1,0,None).unwrap();
-                assert_eq!(stored["items"][0]["details"]["request_context"],
-                    details["request_context"],"persist explicit nulls and false overrides");
-                assert_eq!(stored["items"][0]["details"]["ml_source_policy"],source);
-                assert_eq!(stored["items"][0]["details"]["matcher_context"],
-                    details["matcher_context"]);
-                let error=history_details_with_request(json!({"error":"fixture"}),&req,policy);
-                assert_eq!(error["request_context"],details["request_context"]);
-                assert_eq!(error["ml_source_policy"],source);
-                assert_eq!(error["matcher_context"],details["matcher_context"]);
-                assert_eq!(error["error"],"fixture");
-            }
+        // Provenance is independent of ML enablement: always recorded.
+        for (year,series) in [(Some(2005),Some(false)),(None,None),(None,Some(true))]{
+            let req=MatchRequest{title:"Example.S01E07".into(),year,series};
+            let details=history_details_with_request(pristine.clone(),&req);
+            assert_eq!(details["request_context"],json!({"year":year,"series":series}));
+            assert_eq!(details["ml_source_policy"],"public_api");
+            assert_eq!(details["matcher_context"],json!({
+                "strict_mode":strict_match_mode(),
+                "semantic_revision":MATCHER_SEMANTIC_REVISION
+            }));
+            assert!(!details["request_context"].as_object().unwrap().contains_key("title"));
+            dashboard_history::record(&path,&req.title,"unmatched",None,&details,1);
+            let stored=dashboard_history::history(&path,1,0,None).unwrap();
+            assert_eq!(stored["items"][0]["details"]["request_context"],
+                details["request_context"],"persist explicit nulls and false overrides");
+            assert_eq!(stored["items"][0]["details"]["ml_source_policy"],"public_api");
+            assert_eq!(stored["items"][0]["details"]["matcher_context"],
+                details["matcher_context"]);
+            let error=history_details_with_request(json!({"error":"fixture"}),&req);
+            assert_eq!(error["request_context"],details["request_context"]);
+            assert_eq!(error["ml_source_policy"],"public_api");
+            assert_eq!(error["matcher_context"],details["matcher_context"]);
+            assert_eq!(error["error"],"fixture");
         }
         let cached=cache.get_or_compute("fixture".into(),
             ||panic!("history decoration must not invalidate the diagnostic"),|_|true).unwrap();
@@ -10562,7 +10451,7 @@ mod tests {
     /// The broad matching engine alone, without the anime strict rule. For
     /// fixtures that exercise broad discovery itself.
     fn diagnose_broad(path:&PathBuf,req:&MatchRequest)->Result<Diagnostic,String>{
-        diagnose_with_policy_mode(path,req,MatchPolicy::PublicApi)
+        diagnose_in_mode(path,req)
     }
 
     #[test]
