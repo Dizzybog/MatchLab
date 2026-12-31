@@ -20,7 +20,10 @@ pub(crate) fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_
 fn open_cache(path:&Path)->Result<Connection,String>{
     let conn=Connection::open(cache_path(path)).map_err(|e|e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3)).map_err(|e|e.to_string())?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS episode_airdates(
+    // Without a disk sync for each save: on a slow disk, other matches gave up
+    // waiting for the lock. The dates can be asked for again.
+    conn.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS episode_airdates(
         imdb_id TEXT NOT NULL,air_date TEXT NOT NULL,season INTEGER NOT NULL,episode INTEGER NOT NULL,
         PRIMARY KEY(imdb_id,air_date,season,episode));
         CREATE TABLE IF NOT EXISTS episode_airdate_refresh(imdb_id TEXT PRIMARY KEY,refreshed_at INTEGER NOT NULL);
