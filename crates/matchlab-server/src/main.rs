@@ -26,6 +26,7 @@ mod learning_rule_log;
 mod local_learning;
 mod online_model;
 mod candidate_discovery;
+mod title_exceptions;
 mod title_learning;
 mod learning_cache;
 mod ml_config;
@@ -189,6 +190,7 @@ fn parse_rules_revision()->u64{
         ^ tv_learning::revision().rotate_left(33)
         ^ general_learning::revision().rotate_left(7)
         ^ matchlab_parser::handler_patch_revision().rotate_left(49)
+        ^ matchlab_parser::title_exception_revision().rotate_left(11)
 }
 
 fn stable_parse_snapshot(
@@ -525,6 +527,20 @@ fn numbered_title_is_work(db:&Connection,full:&str)->Result<bool,String>{
         .any(|alias|alias.clean==key
             && matches!(alias.media_type.as_str(),"tvSeries"|"tvMiniSeries")
             && imdb_matcher::semantic_words(&alias.title)==words))
+}
+
+/// "12 Years a Slave" and "28 Days Later": a number that starts a known title
+/// is also read as an episode, which rules the film out.
+fn drop_title_number_episode(db:&Connection,parsed:&mut Value)->Result<(),String>{
+    let Some(number)=(match numbers(parsed.get("episodes")).as_slice(){[one]=>Some(*one),_=>None})else{return Ok(())};
+    if !numbers(parsed.get("seasons")).is_empty(){return Ok(());}
+    let title=parsed["title"].as_str().unwrap_or_default().to_owned();
+    let words=imdb_matcher::semantic_words(&title);
+    if words.len()<2||words[0].parse()!=Ok(number){return Ok(());}
+    let known=tantivy_search::title_aliases_exact(db,&imdb_matcher::clean_title(&title))?.iter()
+        .any(|alias|alias.category=="movie"&&imdb_matcher::semantic_words(&alias.title)==words);
+    if known{parsed["episodes"]=json!([]);}
+    Ok(())
 }
 
 /// Split "Title Part 2" / "Title (part 2)" / "Title 2nd Cour" style names
@@ -3185,6 +3201,7 @@ fn diagnose_in_mode(
             }));
         }
     }
+    if req.series!=Some(true){drop_title_number_episode(&db,&mut parsed_value)?;}
     let parsed=parsed_value.as_object().ok_or("parser returned no object")?;
     let parsed_title = parsed.get("title").and_then(Value::as_str).unwrap_or("");
     let title_owned = if explicit_absolute_episode(&req.title).is_some() && numbers(parsed.get("seasons")).is_empty() {
@@ -5053,13 +5070,14 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
                 tokio::time::sleep(Duration::from_secs(300)).await;
             }
         });
+        if local_learning::active()&&index_phase(&background_index)!=IndexPhase::Ready{
+            tracing::info!("offline ML initialization deferred until search index is ready");
+        }
+        while index_phase(&background_index)!=IndexPhase::Ready{
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        title_exceptions::start(background_metadata.clone());
         if local_learning::active(){
-            if index_phase(&background_index)!=IndexPhase::Ready{
-                tracing::info!("offline ML initialization deferred until search index is ready");
-            }
-            while index_phase(&background_index)!=IndexPhase::Ready{
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
             community_learning::start(background_history.clone(),background_metadata.clone());
             local_learning::start(background_history,background_metadata);
             tracing::info!(elapsed_ms=started.elapsed().as_millis(),
@@ -5074,6 +5092,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/dashboard/stats",get(dashboard_stats_request))
         .route("/api/community/status",get(community_learning::status))
         .route("/api/ml/status",get(ml_status))
+        .route("/api/title-exceptions",get(title_exceptions::status))
         .route("/api/debug/parsing",get(debug_feed::list))
         .route("/api/debug/parsing/status",get(debug_feed::status))
         .route("/api/debug/parsing/{id}",get(debug_feed::detail))

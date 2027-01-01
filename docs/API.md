@@ -18,6 +18,7 @@ The API listens on port **8765**.
 | `GET /health` | Check whether matching is ready |
 | `GET /api/dashboard/history`, `GET /api/dashboard/stats` | Request history and 14-day statistics |
 | `GET /api/ml/status`, `GET /api/community/status` | Local learning and community sharing status |
+| `GET /api/title-exceptions` | How many titles are on the [exception list](#title-exceptions), and the latest 50 |
 | `GET /api/debug/parsing` | Optional [diagnostics feed](#read-only-parsing-diagnostics-feed) |
 | `GET /dash` | Open the dashboard (also accepts the legacy `/` redirect) |
 
@@ -937,6 +938,27 @@ positive and no-match TTLs, and in-process cache hits/misses. The cache
 reuses repeated exact parse/match requests only within the current
 source/rules/metadata namespace; obsolete results are always re-parsed and
 re-matched on demand. It is never a substitute for new verification.
+
+### Title exceptions
+
+Some titles look like release tags to the parser: `Body.Cam.2020` read as "Body"
+(a CAM copy), `Open.Season.3.2010` as season 3 of "Open". After every metadata
+refresh MatchLab writes each known IMDb film and series with at least 1,000 votes
+as a release name, parses it, and compares the result with the real title. A title
+that is misread goes on the exception list, in `matchlab_title_exceptions.sqlite3`
+next to the metadata. This needs no setting and no machine learning.
+
+An exception applies only when the name starts with the whole title and the next
+word agrees with the metadata: the right year (one year off is accepted), or an
+episode marker for a series. A quality tag alone is enough only when the normal
+reading is not itself a known title, so `Body.Cam.1080p` is still a CAM copy of
+"Body". Titles without a letter ("11:14") are never listed.
+
+With machine learning on, names from real requests are checked the same way. That
+adds translated titles, and the misread names also train the title-boundary learner.
+
+`GET /api/title-exceptions` returns `titles` and `latest`, each with `title`,
+`year`, `type`, `misread_as` and `source` (`metadata` or `release`).
 
 `title_boundaries` reports counts of locally deduplicated parser-versus-matcher
 title-boundary discrepancies (`observations`) and aggregate generic regex

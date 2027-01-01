@@ -207,6 +207,8 @@ fn scan(history:&Path,metadata:&Path,local:&mut Connection,
     let mut discovery=crate::candidate_discovery::budget(&tx)?;
     let mut title_evidence=crate::title_learning::budget(&tx)?;
     let mut new_title_observations=0usize;
+    let exceptions=crate::title_exceptions::open(metadata)?;
+    let mut exceptions_changed=false;
     let mut samples=count(&tx,"samples")?;
     let mut patterns=count(&tx,"patterns")?;
     let now=chrono::Utc::now().timestamp();
@@ -230,10 +232,21 @@ fn scan(history:&Path,metadata:&Path,local:&mut Connection,
             &title,&base,&details["selected"]);
         // Older history also holds dashboard diagnostics made with weaker
         // rules; only /match results are title-boundary evidence.
-        let title_observation=if details["ml_source_policy"]=="public_api"{
+        let mut title_observation=if details["ml_source_policy"]=="public_api"{
             crate::title_learning::observe(
                 &tx,&title,&base,&details["selected"],&mut title_evidence)?
         }else{None};
+        // Metadata also recognises the title of a name that was misread and
+        // therefore not matched.
+        if let Some(metadata)=meta.as_ref()
+            &&let Some(work)=crate::title_exceptions::misread_work(metadata,&title,&base)?{
+            exceptions_changed|=crate::title_exceptions::learn(&exceptions,metadata,&work,crate::title_exceptions::Source::Release)?;
+            if title_observation.is_none(){
+                title_observation=crate::title_learning::observe(&tx,&title,&base,&serde_json::json!({
+                    "match_source":"imdb","imdb_id":work.imdb_id,"matched_title":work.title}),
+                    &mut title_evidence)?;
+            }
+        }
         let title_signal=title_observation.map(|observed|observed.signal);
         if let Some(observed)=title_observation{
             flags.push(crate::title_learning::review_flag(observed.signal));
@@ -323,6 +336,7 @@ fn scan(history:&Path,metadata:&Path,local:&mut Connection,
     if new_title_observations>0{
         crate::title_learning::publish(local)?;
     }
+    if exceptions_changed{crate::title_exceptions::publish(&exceptions)?;}
     if let Some(ref metadata)=meta{
         crate::learned_regex::reconcile(local,metadata)?;
     }

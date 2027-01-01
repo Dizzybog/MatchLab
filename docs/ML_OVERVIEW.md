@@ -38,7 +38,9 @@ title-boundary regex. Such proposals are **review-only** and never change the
 live parser until a trusted source diff and regression tests separately prove
 that the new rule improves results. No torrent filenames, matched movie
 names or IMDb IDs are exported in these proposals. Local status is available
-under `/api/ml/status` as `title_boundaries`.
+under `/api/ml/status` as `title_boundaries`. A name that was misread and
+therefore not matched counts too, when IMDb metadata recognises its title. Single
+titles the parser misreads go on the [title exception list](API.md#title-exceptions).
 
 
 Enable learning with **one ML environment variable**:
