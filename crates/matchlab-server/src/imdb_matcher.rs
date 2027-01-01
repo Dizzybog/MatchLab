@@ -374,10 +374,14 @@ fn release_content_words(release_title:&str)->Vec<String>{
         .take(32).take_while(|word|!release_metadata_boundary(word))
         .collect()
 }
-fn semantic_release_content_words(release_title:&str)->Vec<String>{
-    semantic_words(release_title).into_iter()
-        .take(32).take_while(|word|!release_metadata_boundary(word))
-        .collect()
+/// The words of the parsed title are content also when one looks like a year
+/// or a tag: "Space 1999" is not the series "Space".
+fn semantic_release_content_words(release_title:&str,title:&[String])->Vec<String>{
+    let words=semantic_words(release_title);
+    let known=if words.starts_with(title){title.len()}else{0};
+    words.into_iter().enumerate().take(32)
+        .take_while(|(index,word)|*index<known||!release_metadata_boundary(word))
+        .map(|(_,word)|word).collect()
 }
 /// The compact key of a release's content words, or None when it can differ
 /// from the key of a title with the same words. Only ASCII words survive the
@@ -406,11 +410,11 @@ fn longer_release_title_prefixes(parsed_title:&str,release_title:&str)->Vec<Stri
 /// and whose matching span reaches the END of the source's content title.
 /// Requiring two source words avoids treating an isolated generic tag/word
 /// as sufficient suffix evidence. At most 14 trailing words are searched.
-fn longer_release_title_suffix_keys(release_title:&str)->Vec<String>{
+fn longer_release_title_suffix_keys(release_title:&str,title:&[String])->Vec<String>{
     // Preserve non-Latin word boundaries while generating compact ASCII
     // Tantivy keys, so "Scene BLEACH 千年血戦篇" can discover "BLEACH"
     // without treating the Japanese subtitle as an empty token.
-    let content=semantic_release_content_words(release_title);
+    let content=semantic_release_content_words(release_title,title);
     if content.len()<3{return Vec::new();}
     let mut keys=Vec::new();
     let start=content.len().saturating_sub(14).max(1);
@@ -544,7 +548,7 @@ pub fn has_longer_title_evidence_in_release(
     let keys=longer_release_title_prefixes(parsed_title,raw_release);
     let release=semantic_words(raw_release);
     let parsed=semantic_words(parsed_title);
-    let content=semantic_release_content_words(raw_release);
+    let content=semantic_release_content_words(raw_release,&semantic_words(parsed_title));
     let candidate=Aka{
         imdb_id:String::new(),title:matched_title.into(),clean:String::new(),
         year:0,category:String::new(),region:None,ordering:0,
@@ -582,7 +586,7 @@ fn release_component_for_title<'a>(raw:&'a str,title:&str)->&'a str{
     let parsed=semantic_words(title);
     let mut fallback=None;
     for component in raw.rsplit(&['/','\\'][..]).filter(|s|!s.is_empty()){
-        let content=semantic_release_content_words(component);
+        let content=semantic_release_content_words(component,&[]);
         if content.is_empty(){continue;}
         if !parsed.is_empty()
             && (content.starts_with(&parsed)||content.ends_with(&parsed)){
@@ -831,7 +835,7 @@ fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,require
     let semantic_release=semantic_words(title);
     let source_word_count=crate::title_normalization::title_word_count(title);
     let semantic_full_release=semantic_words(release_title);
-    let semantic_content=semantic_release_content_words(release_title);
+    let semantic_content=semantic_release_content_words(release_title,&semantic_release);
 
     // Recognized, explicitly country-qualified TV aliases remain eligible,
     // but do not preempt more specific names on another search path.
@@ -954,7 +958,7 @@ fn search_seasons(db:&Connection,title:&str,year:Option<i32>,series:bool,require
     // Always collect suffix evidence, even if an exact/prefix candidate
     // already exists. Every candidate must be compared in one global rank.
     let suffix_keys=if exact_only{Vec::new()}else{
-        longer_release_title_suffix_keys(release_title)
+        longer_release_title_suffix_keys(release_title,&semantic_release)
     };
     let mut suffix_title_matches=HashSet::new();
     if !suffix_keys.is_empty(){
@@ -3039,14 +3043,14 @@ mod tests{
             ("Scene.Monster.the.Ed.Gein.1080p.WEB-DL",false),
             ("Scene.Monster.the.Ed.Gein.Story.S01E01",true),
         ]{
-            let content=semantic_release_content_words(raw);
+            let content=semantic_release_content_words(raw,&[]);
             let fit=title_suffix_in_original_release_fit(&content,&candidate)
                 .unwrap_or_else(||panic!("expected valid suffix in {raw}"));
             assert_eq!(fit.tier,0);
             assert_eq!(fit.edge,1,
                 "suffix location is the edge tie-breaker; completeness is unmatched_bp");
             assert_eq!(fit.unmatched_bp==0,complete);
-            let keys=longer_release_title_suffix_keys(raw);
+            let keys=longer_release_title_suffix_keys(raw,&[]);
             assert!(keys.iter().any(|key|key.starts_with("monstertheedgein")),
                 "{keys:?}");
             assert!(has_longer_title_evidence_in_release(
@@ -3059,21 +3063,21 @@ mod tests{
             "Scene.Monster.the.Ed.Gein.OtherTitle.S01E01",
         ] {
             assert!(title_suffix_in_original_release_fit(
-                &semantic_release_content_words(raw),&candidate).is_none(),
+                &semantic_release_content_words(raw,&[]),&candidate).is_none(),
                 "unmatched source words may not be ignored: {raw}");
         }
         let too_long=Aka{title:"Monster The Ed Gein Story Of Many Entirely Different Episodes".into(),
             ..candidate.clone()};
         assert!(title_suffix_in_original_release_fit(
-            &semantic_release_content_words("Scene.Monster.the.Ed.Gein.S01E01"),
+            &semantic_release_content_words("Scene.Monster.the.Ed.Gein.S01E01",&[]),
             &too_long).is_none(),
             "require >=50% coverage and <=16 unmatched characters");
-        assert!(longer_release_title_suffix_keys("Scene.Monster.S01E01").is_empty(),
+        assert!(longer_release_title_suffix_keys("Scene.Monster.S01E01",&[]).is_empty(),
             "an isolated generic title cannot justify new suffix discovery");
         assert!(!has_longer_title_evidence_in_release(
             "Scene Monster","Scene.Monster.S01E01",&candidate.title));
         assert!(longer_release_title_suffix_keys(
-            "Scene.BLEACH.千年血戦篇.S01E01").contains(&"bleach".to_string()),
+            "Scene.BLEACH.千年血戦篇.S01E01",&[]).contains(&"bleach".to_string()),
             "Unicode title words remain visible despite ASCII Tantivy keys");
     }
 
@@ -3239,7 +3243,7 @@ mod tests{
         for raw in ["The.Ed.Gein.Story.S01E01",
                     "The.Ed.Gein.Story.2025.S01E01",
                     "The.Ed.Gein.Story.1080p.WEB-DL"]{
-            let content=semantic_release_content_words(raw);
+            let content=semantic_release_content_words(raw,&[]);
             let fit=release_is_imdb_title_suffix_fit(&content,&candidate)
                 .expect("full source title is an IMDb title suffix");
             assert_eq!(fit.tier,0);
@@ -3252,7 +3256,7 @@ mod tests{
                     "Scene.The.Ed.Gein.Story.S01E01",
                     "The.Ed.Gein.Story.Extras.S01E01"]{
             assert!(release_is_imdb_title_suffix_fit(
-                &semantic_release_content_words(raw),&candidate).is_none(),
+                &semantic_release_content_words(raw,&[]),&candidate).is_none(),
                 "a random substring, weak suffix or unmatched word is invalid: {raw}");
         }
     }
@@ -3302,6 +3306,23 @@ mod tests{
         assert_eq!(found.len(),2);
         assert_eq!(found[0].imdb_id,"tt1111111",
             "equal-coverage whole-word prefix must beat suffix, not popularity");
+    }
+    #[test]
+    fn a_year_inside_the_parsed_title_is_not_its_end(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE titles(imdb_id TEXT,title TEXT,clean_title TEXT,
+            year INTEGER,category TEXT,region TEXT,original INTEGER,ordering INTEGER,type TEXT);
+            CREATE TABLE imdb_ratings(imdb_id TEXT,num_votes INTEGER);
+            CREATE TABLE anime_ids(group_id TEXT,type TEXT,value TEXT);
+            CREATE TABLE anime_series_map(imdb_id TEXT,anidb_id TEXT);
+            CREATE TABLE seasons(imdb_id TEXT,max_season INTEGER);
+            INSERT INTO titles VALUES
+                ('tt0000001','Space','space',1985,'series','US',1,0,'tvSeries'),
+                ('tt0000002','Space: 1999','space1999',1975,'series','US',1,0,'tvSeries');
+            INSERT INTO seasons VALUES('tt0000001',2),('tt0000002',2);
+            INSERT INTO imdb_ratings VALUES('tt0000001',90000),('tt0000002',10);").unwrap();
+        let first=|title:&str|search(&db,title,None,true,1,"Space.1999.S01E01.1080p",true,10).unwrap()[0].imdb_id.clone();
+        assert_eq!(first("Space 1999"),"tt0000002");
     }
     #[test]
     fn title_number_mistaken_for_parser_suffix_is_preserved(){

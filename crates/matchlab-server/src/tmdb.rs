@@ -228,7 +228,13 @@ fn read(token:&str,metadata:&Path,search:Option<&Search>,results:&[Found])->Resu
     static WRITING:Mutex<()>=Mutex::new(());
     let _writing=WRITING.lock().unwrap_or_else(|poison|poison.into_inner());
     open_table(metadata).and_then(|mut db|store(&mut db,search.map(Search::key).as_deref(),&works))
-        .map_err(|e|e.to_string())
+        .map_err(|e|e.to_string())?;
+    let ids=works.iter().map(|work|work.imdb_id.as_str()).collect::<Vec<_>>();
+    // The works are stored: without this check they only keep the normal reading.
+    if let Err(error)=crate::title_exceptions::check_tmdb(metadata,&ids){
+        tracing::debug!(%error,"TMDB titles will be checked later");
+    }
+    Ok(())
 }
 fn asked(db:&Connection,query:&str)->rusqlite::Result<bool>{
     Ok(db.query_row("SELECT 1 FROM searches WHERE query=?1 AND asked_at>?2",

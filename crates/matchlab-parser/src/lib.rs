@@ -13,6 +13,9 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 mod prefilter;
+mod title_exception;
+pub use title_exception::{install_title_exceptions, parse_with_title_exception, title_boundary,
+    title_exception_revision, title_words, TitleBoundary, TitleException};
 
 use prefilter::{Gate, Hits, Prefilter};
 
@@ -3324,24 +3327,25 @@ static PATH_COMPONENT_CACHE:std::sync::OnceLock<Mutex<HashMap<
 >>>=std::sync::OnceLock::new();
 fn cached_path_component(raw:&str,translate_languages:bool)
     ->Result<Map<String,Value>,ParseError>{
-    let generation=handler_patch_revision();
+    let revision=||handler_patch_revision()^title_exception_revision();
+    let generation=revision();
     let key=(raw.to_owned(),translate_languages);
     let cache=PATH_COMPONENT_CACHE.get_or_init(||Mutex::new(HashMap::new()));
     // Copy only the Arc under the global cache lock, not the nested JSON
     // map. The regex generation is rechecked *after* releasing the lock.
     let cached=cache.try_lock().ok().and_then(|guard|{
         guard.get(&key)
-            .filter(|(revision,at,_)|
-                *revision==generation
+            .filter(|(saved,at,_)|
+                *saved==generation
                 &&at.elapsed()<std::time::Duration::from_secs(30))
             .map(|(_,_,value)|Arc::clone(value))
     });
     if let Some(value)=cached {
-        if handler_patch_revision()==generation{return Ok((*value).clone());}
+        if revision()==generation{return Ok((*value).clone());}
     }
     let result=parse_path_component(raw,translate_languages)?;
     let cache_copy=Arc::new(result.clone());
-    if handler_patch_revision()==generation {
+    if revision()==generation {
         if let Ok(mut guard)=cache.try_lock(){
             const MAX_COMPONENTS:usize=2048;
             if guard.len()>=MAX_COMPONENTS{
@@ -3424,6 +3428,13 @@ fn single_file_x_of_y_episode(raw:&str,result:&mut Map<String,Value>){
 // Parse each directory entry independently. The path-level merge below
 // never concatenates release names (which could confuse episode coordinates).
 fn parse_path_component(raw: &str, translate_languages: bool) -> Result<Map<String,Value>,ParseError> {
+    // Learning and replay must see the handlers' own reading.
+    if !CANONICAL_ONLY.with(Cell::get) && !CAPTURE_ALL_MATCHES.with(Cell::get)
+        && REPLAY_ENGINE.with(|slot|slot.borrow().is_none())
+        && let Some(parsed)=title_exception::parse_active(raw,translate_languages)?
+    {
+        return Ok(parsed);
+    }
     let original_raw = raw;
     let normalized = normalize_release_confusables(raw);
     let release = normalized.as_ref();
