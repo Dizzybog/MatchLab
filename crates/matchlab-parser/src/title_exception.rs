@@ -163,6 +163,10 @@ fn show_title(value: &mut Value, title: &str) {
 }
 fn parse_hidden(raw: &str, (start, end): (usize, usize), translate: bool) -> Result<Option<Map<String, Value>>, ParseError> {
     let hidden = format!("{}{PLACEHOLDER}{}", &raw[..start], &raw[end..]);
+    // Hiding the placeholder itself would never end.
+    if hidden == raw {
+        return Ok(None);
+    }
     let mut parsed = parse_path_component(&hidden, translate)?;
     if parsed.get("title").and_then(Value::as_str) != Some(PLACEHOLDER) {
         return Ok(None);
@@ -194,6 +198,11 @@ mod tests {
     use serde_json::json;
     fn exception(title: &str, year: i64, series: bool, bare: bool) -> TitleException {
         TitleException { words: title_words(title), year, series, bare }
+    }
+    #[test]
+    fn a_title_that_is_the_placeholder_is_left_alone() {
+        let raw = format!("{PLACEHOLDER}.S01E01");
+        assert!(parse_hidden(&raw, (0, PLACEHOLDER.len()), false).unwrap().is_none());
     }
     #[test]
     fn applies_only_where_the_words_after_the_title_agree() {

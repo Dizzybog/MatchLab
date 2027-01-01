@@ -119,9 +119,11 @@ fn exception_for(meta:&Connection,work:&Work,source:Source)->Result<Option<(Titl
 pub fn learn(db:&Connection,meta:&Connection,work:&Work,source:Source)->Result<bool,String>{
     let Some((exception,misread))=exception_for(meta,work,source)?else{
         let Some(name)=release_spelling(&work.title)else{return Ok(false)};
-        // The parser reads it right by now.
-        return db.execute("DELETE FROM title_exceptions WHERE words=?1 AND year=?2 AND series=?3",
-            params![title_words(&name).join(" "),work.year,work.series]).map(|n|n>0).map_err(err);
+        // The parser reads it right by now. Anime is checked with other names
+        // ("- 05"), so it and the other sources say nothing about each other.
+        return db.execute("DELETE FROM title_exceptions WHERE words=?1 AND year=?2 AND series=?3
+            AND (source='anidb')=?4",
+            params![title_words(&name).join(" "),work.year,work.series,source==Source::AniDb]).map(|n|n>0).map_err(err);
     };
     db.execute("INSERT INTO title_exceptions(words,year,series,title,bare,misread,source,updated_at)
         SELECT ?1,?2,?3,?4,?5,?6,?7,strftime('%s','now')
@@ -244,11 +246,11 @@ fn sweep(db:&mut Connection,meta:&Connection,source:Source)->Result<(bool,bool),
 }
 pub fn start(metadata:PathBuf){
     let worker=std::thread::Builder::new().name("matchlab-title-exceptions".into()).spawn(move||{
-        let mut published=false;
         loop{
             let result=(||->Result<bool,String>{
                 let mut db=open(&metadata)?;
-                if !published{publish(&db)?;published=true;}
+                // Every round, so a list saved before an error is not left unused.
+                publish(&db)?;
                 let mut changed=false;
                 for source in [Source::Imdb,Source::AniDb,Source::Tmdb]{
                     if source==Source::Tmdb&&!crate::tmdb::enabled(){continue;}
@@ -369,6 +371,14 @@ mod tests{
             crate::drop_title_number_episode(&meta,&mut parsed).unwrap();
             assert_eq!(parsed["episodes"],left,"{title}");
         }
+    }
+    #[test]
+    fn a_right_reading_removes_only_what_was_checked_the_same_way(){
+        let (meta,db)=(metadata(),learner());
+        let work=Work{imdb_id:String::new(),title:"Plain Show".into(),year:0,series:true};
+        db.execute("INSERT INTO title_exceptions VALUES('plain show',0,1,'Plain Show',0,'Plain','anidb',0)",[]).unwrap();
+        assert!(!learn(&db,&meta,&work,Source::Tmdb).unwrap());
+        assert!(learn(&db,&meta,&work,Source::AniDb).unwrap());
     }
     #[test]
     fn a_work_tmdb_brings_later_is_checked_then(){
