@@ -943,7 +943,7 @@ re-matched on demand. It is never a substitute for new verification.
 
 Some titles look like release tags to the parser: `Body.Cam.2020` read as "Body"
 (a CAM copy), `Open.Season.3.2010` as season 3 of "Open". After every metadata
-refresh MatchLab writes each known IMDb film and series with at least 1,000 votes
+refresh MatchLab writes each known IMDb film and series with at least 10 votes
 as a release name, parses it, and compares the result with the real title. A title
 that is misread goes on the exception list, in `matchlab_title_exceptions.sqlite3`
 next to the metadata. This needs no setting and no machine learning.
