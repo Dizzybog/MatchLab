@@ -93,6 +93,8 @@ struct AppState {
 enum IndexPhase {
     WaitingForMetadata,
     Indexing,
+    /// The index is open, but no list of misread titles was ever made here.
+    CheckingTitles,
     Ready,
     Failed(String),
 }
@@ -101,6 +103,18 @@ fn index_phase(state:&Arc<Mutex<IndexPhase>>)->IndexPhase {
 }
 fn set_index_phase(state:&Arc<Mutex<IndexPhase>>,phase:IndexPhase){
     *state.lock().unwrap_or_else(|poison|poison.into_inner())=phase;
+}
+/// A new installation is ready when the title exception list is made too; later
+/// ones start with the list they have while a new one is made.
+fn index_opened(state:&Arc<Mutex<IndexPhase>>,metadata:&std::path::Path){
+    if index_phase(state)==IndexPhase::Ready{return;}
+    let first=title_exceptions::load_or_wait(metadata);
+    if first{tracing::info!("checking known titles for the first time; matching waits for it");}
+    set_index_phase(state,if first{IndexPhase::CheckingTitles}else{IndexPhase::Ready});
+}
+fn titles_checked(state:&Arc<Mutex<IndexPhase>>){
+    let mut phase=state.lock().unwrap_or_else(|poison|poison.into_inner());
+    if *phase==IndexPhase::CheckingTitles{*phase=IndexPhase::Ready;}
 }
 fn matching_available(state:&AppState)->bool{
     index_phase(&state.index_phase)==IndexPhase::Ready
@@ -4514,6 +4528,8 @@ async fn readiness(State(state):State<AppState>) -> (StatusCode,Json<Value>) {
             IndexPhase::Failed(error)=>("error",format!("Metadata indexing failed: {error}")),
             IndexPhase::Indexing|IndexPhase::Ready=>
                 ("indexing","Metadata indexing in progress".to_owned()),
+            IndexPhase::CheckingTitles=>
+                ("indexing","Checking known titles for the first time".to_owned()),
             IndexPhase::WaitingForMetadata=>
                 ("initializing","Waiting for metadata import".to_owned()),
         }
@@ -4933,7 +4949,11 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
                         // Pre-open the new on-disk index off the async executor.
                         // This avoids leaving the first request after refresh to
                         // perform a full Tantivy build.
-                        set_index_phase(&refresh_index_state,IndexPhase::Indexing);
+                        // The index was built before the metadata was published, so
+                        // a server that is ready stays ready.
+                        if index_phase(&refresh_index_state)!=IndexPhase::Ready{
+                            set_index_phase(&refresh_index_state,IndexPhase::Indexing);
+                        }
                         let warm_target=target.clone();
                         match tokio::task::spawn_blocking(move || -> Result<(),String> {
                             let conn=Connection::open_with_flags(
@@ -4942,7 +4962,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
                             tantivy_search::warmup(&conn)
                         }).await {
                             Ok(Ok(())) => {
-                                set_index_phase(&refresh_index_state,IndexPhase::Ready);
+                                index_opened(&refresh_index_state,&target);
                                 tracing::info!("refreshed Tantivy index ready");
                             },
                             Ok(Err(error)) => {
@@ -4986,6 +5006,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&host).await?;
     if std::path::Path::new(&db).is_file(){
         let startup_target=PathBuf::from(&db);
+        let opened=startup_target.clone();
         let startup_index_state=index_state.clone();
         tokio::spawn(async move{
             let started=Instant::now();
@@ -4999,7 +5020,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
             }).await;
             match warmup{
                 Ok(Ok(()))=>{
-                    set_index_phase(&startup_index_state,IndexPhase::Ready);
+                    index_opened(&startup_index_state,&opened);
                     tracing::info!(elapsed_ms=started.elapsed().as_millis(),
                         "startup Tantivy indexing completed");
                 },
@@ -5073,10 +5094,14 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         if local_learning::active()&&index_phase(&background_index)!=IndexPhase::Ready{
             tracing::info!("offline ML initialization deferred until search index is ready");
         }
+        while !matches!(index_phase(&background_index),IndexPhase::CheckingTitles|IndexPhase::Ready){
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let checked=background_index.clone();
+        title_exceptions::start(background_metadata.clone(),move||titles_checked(&checked));
         while index_phase(&background_index)!=IndexPhase::Ready{
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        title_exceptions::start(background_metadata.clone());
         if local_learning::active(){
             community_learning::start(background_history.clone(),background_metadata.clone());
             local_learning::start(background_history,background_metadata);
@@ -7596,6 +7621,29 @@ mod tests {
         assert_eq!(index_phase(&phase),IndexPhase::Ready);
         set_index_phase(&phase,IndexPhase::Failed("bad metadata".into()));
         assert!(matches!(index_phase(&phase),IndexPhase::Failed(_)));
+        // A failed index is not made ready by the title check.
+        titles_checked(&phase);
+        assert!(matches!(index_phase(&phase),IndexPhase::Failed(_)));
+        let folder=std::env::temp_dir().join(format!("matchlab-first-list-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let metadata=folder.join("metadata.sqlite3");
+        index_opened(&phase,&metadata);
+        assert_eq!(index_phase(&phase),IndexPhase::CheckingTitles);
+        titles_checked(&phase);
+        assert_eq!(index_phase(&phase),IndexPhase::Ready);
+        // An update has a list from before, whatever build made it.
+        Connection::open(folder.join("matchlab_title_exceptions.sqlite3")).unwrap()
+            .execute_batch("INSERT INTO title_sweep VALUES('anidb','older build','1');
+                INSERT INTO title_exceptions VALUES('first list loaded uncut',2020,0,'First List Loaded Uncut',0,
+                    'First List Loaded','imdb',0);").unwrap();
+        set_index_phase(&phase,IndexPhase::Indexing);
+        index_opened(&phase,&metadata);
+        assert_eq!(index_phase(&phase),IndexPhase::Ready);
+        // Its titles are in use as soon as the server is ready.
+        assert_eq!(matchlab_parser::parse_title("First.List.Loaded.Uncut.2020.1080p.WEB.x264-GRP",false).unwrap()["title"],
+            "First List Loaded Uncut");
+        matchlab_parser::install_title_exceptions(Vec::new());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]
