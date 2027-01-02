@@ -14,9 +14,9 @@ use std::{path::{Path,PathBuf},sync::Mutex,time::Duration};
 use unicode_normalization::UnicodeNormalization;
 
 /// Keeps obscure works from claiming ordinary words in release names.
-const MIN_VOTES:i64=1000;
+const MIN_VOTES:i64=10;
 const MAX_WORDS:usize=12;
-const MAX_ROWS:i64=20_000;
+const MAX_ROWS:i64=100_000;
 const SWEEP_BATCH:i64=250;
 static STATUS:Mutex<Value>=Mutex::new(Value::Null);
 
@@ -261,7 +261,7 @@ pub fn start(metadata:PathBuf){
                         drop(meta);
                         changed|=added;
                         if !more{break;}
-                        std::thread::sleep(Duration::from_millis(250));
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
                 // Once per round: each new list empties the parse cache.
@@ -319,7 +319,7 @@ mod tests{
             ("tt0000001","Body Cam",2020,"movie",9000),("tt0000002","Body",2015,"movie",9000),
             ("tt0000003","12 Years a Slave",2013,"movie",9000),("tt0000004","Web Therapy",2011,"tvSeries",9000),
             ("tt0000005","Open Season 3",2010,"movie",9000),("tt0000006","Inception",2010,"movie",9000),
-            ("tt0000007","Stan Against Evil",2016,"tvSeries",10),
+            ("tt0000007","Stan Against Evil",2016,"tvSeries",9),
             ("tt0000008","9",2009,"movie",9000),("tt0000009","11:14",2003,"movie",9000)]{
             db.execute("INSERT INTO titles VALUES(?1,?2,?3,?4,?5,NULL,1,0,?6)",
                 params![id,title,clean_title(title),year,if kind=="movie"{"movie"}else{"series"},kind]).unwrap();
