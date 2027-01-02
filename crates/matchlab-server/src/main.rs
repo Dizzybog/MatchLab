@@ -108,7 +108,7 @@ fn set_index_phase(state:&Arc<Mutex<IndexPhase>>,phase:IndexPhase){
 /// ones start with the list they have while a new one is made.
 fn index_opened(state:&Arc<Mutex<IndexPhase>>,metadata:&std::path::Path){
     if index_phase(state)==IndexPhase::Ready{return;}
-    let first=title_exceptions::first_list_missing(metadata);
+    let first=title_exceptions::load_or_wait(metadata);
     if first{tracing::info!("checking known titles for the first time; matching waits for it");}
     set_index_phase(state,if first{IndexPhase::CheckingTitles}else{IndexPhase::Ready});
 }
@@ -7633,10 +7633,16 @@ mod tests {
         assert_eq!(index_phase(&phase),IndexPhase::Ready);
         // An update has a list from before, whatever build made it.
         Connection::open(folder.join("matchlab_title_exceptions.sqlite3")).unwrap()
-            .execute("INSERT INTO title_sweep VALUES('anidb','older build','1')",[]).unwrap();
+            .execute_batch("INSERT INTO title_sweep VALUES('anidb','older build','1');
+                INSERT INTO title_exceptions VALUES('first list loaded uncut',2020,0,'First List Loaded Uncut',0,
+                    'First List Loaded','imdb',0);").unwrap();
         set_index_phase(&phase,IndexPhase::Indexing);
         index_opened(&phase,&metadata);
         assert_eq!(index_phase(&phase),IndexPhase::Ready);
+        // Its titles are in use as soon as the server is ready.
+        assert_eq!(matchlab_parser::parse_title("First.List.Loaded.Uncut.2020.1080p.WEB.x264-GRP",false).unwrap()["title"],
+            "First List Loaded Uncut");
+        matchlab_parser::install_title_exceptions(Vec::new());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

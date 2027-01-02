@@ -249,9 +249,14 @@ fn sweep(db:&mut Connection,meta:&Connection,source:Source)->Result<(bool,bool),
 fn filled(db:&Connection)->bool{
     db.query_row("SELECT 1 FROM title_sweep WHERE source='anidb'",[],|_|Ok(())).is_ok()
 }
-/// Whether matching should wait for the first list. A list that cannot be
-/// opened is not waited for.
-pub fn first_list_missing(metadata:&Path)->bool{open(metadata).is_ok_and(|db|!filled(&db))}
+/// Loads the saved list. Returns whether matching should wait for the first one;
+/// a list that cannot be opened is not waited for.
+pub fn load_or_wait(metadata:&Path)->bool{
+    open(metadata).and_then(|db|{publish(&db)?;Ok(!filled(&db))}).unwrap_or_else(|error|{
+        tracing::warn!(%error,"title exception list not loaded");
+        false
+    })
+}
 /// `round_done` is called after every round, also one that failed.
 pub fn start(metadata:PathBuf,round_done:impl Fn()+Send+'static){
     let worker=std::thread::Builder::new().name("matchlab-title-exceptions".into()).spawn(move||{
