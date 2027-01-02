@@ -34,7 +34,10 @@ The HTTP server starts immediately, **before Tantivy startup indexing**.
 `initializing` (waiting for imported metadata), `indexing` (building or
 opening Tantivy), or `error` (failed index initialization). Both return
 HTTP `200` and `{"status":"ready"}` when the current metadata and index
-are fully available. Dashboard health labels and a non-wrapping notice
+are fully available. A new installation also waits for the first
+[title exception list](#title-exceptions), a few minutes more. After an update
+or a metadata refresh the metadata and the list from before stay in use, and
+the server stays ready, while new ones are made. Dashboard health labels and a non-wrapping notice
 show the current phase; proxy HTML/503 responses no longer generate raw
 JSON parse exceptions. Until ready, `/match` and `/alias` return a
 structured HTTP `503` indexing response rather than attempting a

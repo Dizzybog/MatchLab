@@ -244,13 +244,24 @@ fn sweep(db:&mut Connection,meta:&Connection,source:Source)->Result<(bool,bool),
     tx.commit().map_err(err)?;
     Ok((changed,true))
 }
-pub fn start(metadata:PathBuf){
+/// Whether the titles were checked once, by any build or metadata: AniDB's are
+/// checked after all of IMDb's. TMDB's table starts empty and fills with use.
+fn filled(db:&Connection)->bool{
+    db.query_row("SELECT 1 FROM title_sweep WHERE source='anidb'",[],|_|Ok(())).is_ok()
+}
+/// Whether matching should wait for the first list. A list that cannot be
+/// opened is not waited for.
+pub fn first_list_missing(metadata:&Path)->bool{open(metadata).is_ok_and(|db|!filled(&db))}
+/// `round_done` is called after every round, also one that failed.
+pub fn start(metadata:PathBuf,round_done:impl Fn()+Send+'static){
     let worker=std::thread::Builder::new().name("matchlab-title-exceptions".into()).spawn(move||{
         loop{
             let result=(||->Result<bool,String>{
                 let mut db=open(&metadata)?;
                 // Every round, so a list saved before an error is not left unused.
                 publish(&db)?;
+                // Matching waits for the first list, so nothing is slowed down by it.
+                let pause=Duration::from_millis(if filled(&db){100}else{0});
                 let mut changed=false;
                 for source in [Source::Imdb,Source::AniDb,Source::Tmdb]{
                     if source==Source::Tmdb&&!crate::tmdb::enabled(){continue;}
@@ -261,7 +272,7 @@ pub fn start(metadata:PathBuf){
                         drop(meta);
                         changed|=added;
                         if !more{break;}
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(pause);
                     }
                 }
                 // Once per round: each new list empties the parse cache.
@@ -273,6 +284,7 @@ pub fn start(metadata:PathBuf){
                 Ok(false)=>{},
                 Err(error)=>tracing::warn!(%error,"title exception check will be retried"),
             }
+            round_done();
             std::thread::sleep(Duration::from_secs(300));
         }
     });
@@ -389,6 +401,8 @@ mod tests{
             INSERT INTO tmdb.works VALUES('tt0000020',0,2022,0,100);
             INSERT INTO tmdb.titles VALUES('tt0000020','Ordinary Name','ordinaryname',1,0);").unwrap();
         assert!(!all(&mut db,&meta,Source::Tmdb));
+        assert!(!filled(&db));
+        all(&mut db,&meta,Source::AniDb);
         meta.execute_batch("INSERT INTO tmdb.works VALUES('tt0000021',0,2023,0,200);
             INSERT INTO tmdb.titles VALUES('tt0000021','Friendly Uncut','friendlyuncut',1,0);").unwrap();
         assert!(all(&mut db,&meta,Source::Tmdb));
